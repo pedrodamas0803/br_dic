@@ -46,6 +46,58 @@ def plot_field(
     return p
 
 
+CONVERGENCE_LABELS = {
+    "residual_rms": "residual RMS",
+    "residual_rel": "residual / initial",
+    "cost": "cost",
+    "reg_cost": "regularisation cost",
+    "grad_rel": "|gradient| / initial",
+    "dU_rel": "|dU| / |U|",
+    "dU_max": "max |dU| (px)",
+    "n_out": "points outside image",
+    "time": "iteration time (s)",
+}
+
+
+def plot_convergence(history, metrics=("residual_rms", "grad_rel", "dU_rel"), axes=None, tol=None):
+    """Convergence curves of a correlation, one panel per metric.
+
+    ``history`` is a :class:`DICResult`, its ``history`` list, or the ``history``
+    dict of :func:`load_result`. Iterations of all scales are drawn end to end,
+    with a dashed line where the pyramid level changes. ``tol`` draws the
+    convergence threshold on the ``dU_rel`` panel.
+    """
+    import matplotlib.pyplot as plt
+
+    history = getattr(history, "history", history)
+    if isinstance(history, dict):  # columns, as load_result gives them
+        n = len(next(iter(history.values())))
+        history = [{k: v[i] for k, v in history.items()} for i in range(n)]
+    if axes is None:
+        _, axes = plt.subplots(len(metrics), 1, sharex=True, figsize=(6, 2.2 * len(metrics)), squeeze=False)
+        axes = axes[:, 0]
+    axes = np.atleast_1d(axes)
+    k = np.arange(1, len(history) + 1)
+    scales = np.array([h.get("scale", 0) for h in history])
+    breaks = k[1:][np.diff(scales) != 0] - 0.5
+    for ax, m in zip(axes, metrics):
+        y = np.array([h.get(m, np.nan) for h in history], float)
+        for s in np.unique(scales):
+            sel = scales == s
+            ax.plot(k[sel], y[sel], "o-", ms=3, label=f"scale {s}")
+        for x in breaks:
+            ax.axvline(x, color="0.6", ls="--", lw=0.8)
+        if m == "dU_rel" and tol:
+            ax.axhline(tol, color="tab:red", ls=":", lw=1, label="tol")
+        if m not in ("n_out", "time") and np.all(y[np.isfinite(y)] > 0):
+            ax.set_yscale("log")
+        ax.set_ylabel(CONVERGENCE_LABELS.get(m, m))
+        ax.grid(True, which="both", alpha=0.3)
+    axes[0].legend(fontsize="small", loc="upper right")
+    axes[-1].set_xlabel("Gauss-Newton iteration (all scales)")
+    return axes
+
+
 def plot_residual(result, ax=None, cmap="RdBu_r", vmax: float | None = None):
     """Matplotlib map of the 2D correlation residual."""
     import matplotlib.pyplot as plt

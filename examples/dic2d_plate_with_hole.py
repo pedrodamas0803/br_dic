@@ -14,7 +14,7 @@ import numpy as np
 from br_dic import image as im
 from br_dic import meshing
 from br_dic import postprocessing as post
-from br_dic.correlation import correlate
+from br_dic.correlation import ConvergenceMonitor, correlate
 
 out = Path(__file__).parent / "output"
 out.mkdir(exist_ok=True)
@@ -48,10 +48,14 @@ mesh = meshing.mesh_image_2d(mask, element_size=12, sigma=1.0, save=out / "plate
 print(mesh)
 
 # --- correlation module: multiscale, equilibrium-gap regularised FE-DIC -----------
+# verbose=True (default) prints a convergence table; the monitor plots it live.
+monitor = ConvergenceMonitor(metrics=("residual_rms", "grad_rel", "dU_rel"), tol=1e-3)
 res = correlate(
     f_n, g_n, mesh,
     scales=3, regularization="equilibrium_gap", reg_length=30, interp_order=3,
+    callback=monitor,
 )  # fmt: skip
+monitor.figure.savefig(out / "dic2d_convergence.png", dpi=90)
 err = res.displacement - u_true(mesh.nodes)
 print(f"max |error| = {np.abs(err).max():.4f} px, residual rms = {res.residual_rms():.4f}")
 

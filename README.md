@@ -47,6 +47,29 @@ post.write_vtu("result.vtu", mesh, res.U)            # open in ParaView
 post.save_result("result.h5", res)
 ```
 
+### Convergence feedback
+
+With `verbose=True` (default) every Gauss-Newton iteration prints a line
+(values illustrative):
+
+```
+   it   residual     r/r0       cost   reg.cost  |grad|/g0   |dU|/|U|  max|dU|px    out  time(s)
+    1  6.912e-01   1.0000  4.778e-01  0.000e+00  1.000e+00  1.000e+00  2.311e+00      0    0.041
+```
+
+residual RMS (normalised grey levels) and its ratio to the scale's first
+iteration, total / regularisation cost, relative gradient norm, update size,
+points mapped outside the image and iteration time. The same values are in
+`res.history` (also saved to HDF5). For a live plot or custom logic, pass a
+callback; returning `True` stops the current scale:
+
+```python
+from br_dic import ConvergenceMonitor
+mon = ConvergenceMonitor(metrics=("residual_rms", "grad_rel", "dU_rel"))
+res = correlate(f, g, mesh, scales=3, callback=mon)    # window updates live
+post.plot_convergence(res)                             # or afterwards
+```
+
 See `examples/` for complete 2D and 3D pipelines (`dic2d_plate_with_hole.py`,
 `dvc3d_porous_sphere.py`) and `show_results_*.py` for the result figures.
 

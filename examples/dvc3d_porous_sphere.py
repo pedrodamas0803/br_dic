@@ -15,7 +15,7 @@ from br_dic import image as im
 from br_dic import meshing
 from br_dic import postprocessing as post
 from br_dic.backend import get_backend
-from br_dic.correlation import correlate
+from br_dic.correlation import ConvergenceMonitor, correlate
 
 out = Path(__file__).parent / "output"
 out.mkdir(exist_ok=True)
@@ -52,7 +52,14 @@ print(mesh)
 
 # --- correlation module ------------------------------------------------------------
 print("backend:", get_backend())
-res = correlate(fb, gb, mesh, scales=2, regularization="equilibrium_gap", reg_length=20)
+# verbose=True (default) prints a convergence table; the monitor plots it live.
+monitor = ConvergenceMonitor(metrics=("residual_rms", "grad_rel", "dU_rel", "n_out"), tol=1e-3)
+res = correlate(
+    fb, gb, mesh,
+    scales=2, regularization="equilibrium_gap", reg_length=20,
+    callback=monitor,
+)  # fmt: skip
+monitor.figure.savefig(out / "dvc3d_convergence.png", dpi=90)
 
 
 def u_true_binned(p):  # same field expressed in binned voxels

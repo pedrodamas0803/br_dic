@@ -1,6 +1,7 @@
 """Finite-element DIC (2D) and DVC (3D)."""
 
 from .dic import DIC, DICOptions, DICResult, correlate, fft_translation
+from .monitor import ConvergenceMonitor
 from .regularization import (
     equilibrium_gap_operator,
     laplacian_matrix,
@@ -12,6 +13,7 @@ from .regularization import (
 from .solvers import SparseSolver
 
 __all__ = [
+    "ConvergenceMonitor",
     "DIC",
     "DICOptions",
     "DICResult",

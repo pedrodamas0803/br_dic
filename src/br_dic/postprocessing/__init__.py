@@ -9,7 +9,7 @@ from .fields import (
     strain,
 )
 from .io import load_result, save_result
-from .plotting import plot_field, plot_residual
+from .plotting import plot_convergence, plot_field, plot_residual
 from .vtk_export import (
     export_series,
     image_to_pyvista,
@@ -26,6 +26,7 @@ __all__ = [
     "export_series",
     "image_to_pyvista",
     "load_result",
+    "plot_convergence",
     "plot_field",
     "plot_residual",
     "principal_strains",

@@ -6,11 +6,27 @@ across iterations, so it is factorised once and reused.
 
 from __future__ import annotations
 
+import warnings
+from functools import cache
+
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from ..backend import PARDISO_AVAILABLE
+
+
+@cache
+def _pardiso_usable() -> bool:
+    """pypardiso is installed *and* finds the MKL runtime (it raises on import otherwise)."""
+    if not PARDISO_AVAILABLE:
+        return False
+    try:
+        import pypardiso  # noqa: F401
+    except (ImportError, OSError) as e:
+        warnings.warn(f"pypardiso unusable ({e}); falling back to SciPy SuperLU", stacklevel=3)
+        return False
+    return True
 
 
 class SparseSolver:
@@ -24,7 +40,7 @@ class SparseSolver:
     def __init__(self, A, method: str = "auto"):
         self.A = sp.csr_matrix(A)
         if method == "auto":
-            method = "pardiso" if PARDISO_AVAILABLE else "splu"
+            method = "pardiso" if _pardiso_usable() else "splu"
         self.method = method
         if method == "pardiso":
             import pypardiso

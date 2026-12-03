@@ -17,6 +17,7 @@ system is factorised once on the CPU (MKL PARDISO when installed).
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -46,6 +47,12 @@ class DICOptions:
     brightness_correction : zero-mean / unit-std normalisation of both images over
         the ROI (ZNSSD-like; robust to affine grey-level changes).
     init_translation : rigid-translation initial guess by FFT cross-correlation.
+    verbose : print a per-iteration convergence table (see :class:`DICResult.history`).
+    callback : ``callback(info: dict)`` called after every Gauss-Newton iteration,
+        with the history entry (``scale``, ``iter``, ``residual_rms``, ...) plus
+        ``U``, the current displacements in full-resolution pixels. Return ``True``
+        to stop iterating at the current scale. :class:`ConvergenceMonitor` is a
+        ready-made live plot.
     """
 
     max_iter: int = 50
@@ -63,10 +70,30 @@ class DICOptions:
     solver: str = "auto"
     device: str | None = None
     verbose: bool = True
+    callback: Callable[[dict], bool | None] | None = None
 
 
 @dataclass
 class DICResult:
+    """Correlation result.
+
+    ``history`` holds one dict per Gauss-Newton iteration, all scales together:
+
+    * ``scale``, ``iter`` : pyramid level (0 = full resolution), iteration number;
+    * ``residual_rms`` : weighted RMS of ``f - g(x + u)`` (normalised grey levels)
+      at the start of the iteration;
+    * ``residual_rel`` : ``residual_rms`` over its value at the first iteration
+      of the scale;
+    * ``cost``, ``reg_cost`` : total functional and its regularisation part,
+      divided by the sum of the weights (so ``cost = residual_rms**2 + reg_cost``);
+    * ``grad_rel`` : norm of the functional's gradient (Gauss-Newton right-hand
+      side) over its value at the first iteration of the scale;
+    * ``dU_rel``, ``dU_max`` : relative norm of the update and its largest nodal
+      component in full-resolution pixels;
+    * ``n_out`` : integration points mapped outside the deformed image;
+    * ``time`` : wall time of the iteration in seconds.
+    """
+
     mesh: Mesh
     U: np.ndarray
     converged: bool
@@ -159,11 +186,9 @@ class DIC:
                 l0 = o.coarse_reg_length or max(o.reg_length or 0.0, 8 * mesh.element_size())
             self._log(f"--- scale {s} (binning {fac}, image {f.shape}, reg {kind} l0={l0})")
             Us, hist, conv, extra = self._solve_scale(
-                f, g, mesh_s, U / fac, kind, l0 / fac if l0 else None
+                f, g, mesh_s, U / fac, kind, l0 / fac if l0 else None, s, fac
             )
             U = Us * fac
-            for h in hist:
-                h["scale"] = s
             history += hist
         return DICResult(
             mesh=mesh,
@@ -178,7 +203,7 @@ class DIC:
         )
 
     # -------------------------------------------------------------- one scale
-    def _solve_scale(self, f, g, mesh: Mesh, U, reg_kind, l0):
+    def _solve_scale(self, f, g, mesh: Mesh, U, reg_kind, l0, scale=0, fac=1):
         o, bk = self.opts, self.backend
         xp = bk.xp
         t0 = time.perf_counter()
@@ -231,34 +256,78 @@ class DIC:
         fp_d = bk.asarray(fp)
         w_d = bk.asarray(w)
         wsum = float(w.sum())
+        extent_d = bk.asarray(G.extent, np.float64)
 
         def residual(U):
-            u_pts = phi_d @ bk.asarray(U.reshape(d, -1).T)  # (np, d)
-            gp = G.interp(coords_d + u_pts).astype(xp.float64)
+            """Residual at the integration points and number of points outside g."""
+            x = coords_d + phi_d @ bk.asarray(U.reshape(d, -1).T)  # (np, d)
+            n_out = int((~xp.all((x >= 0) & (x <= extent_d), axis=1)).sum())
+            gp = G.interp(x).astype(xp.float64)
             if o.brightness_correction:
                 gm = (w_d * gp).sum() / wsum
                 gs = xp.sqrt((w_d * (gp - gm) ** 2).sum() / wsum)
                 gp = (gp - gm) / gs
-            return fp_d - gp
+            return fp_d - gp, n_out
 
+        self._log(
+            "   it   residual     r/r0       cost   reg.cost  |grad|/g0   |dU|/|U|  max|dU|px    out  time(s)"
+        )
         history, converged = [], False
+        rms0 = g0 = None
         for it in range(1, o.max_iter + 1):
-            r = residual(U)
+            t_it = time.perf_counter()
+            r, n_out = residual(U)
             b = to_numpy(phiT_d @ (wgrad_d * r[:, None])).T.ravel()
+            reg_cost = 0.0
             if L is not None:
-                b -= a_reg * (L @ U)
+                LU = L @ U
+                b -= a_reg * LU
+                reg_cost = float(a_reg * (U @ LU)) / wsum
             dU = solver.solve(b)
             U = U + dU
+
             rms = float(xp.sqrt((w_d * r**2).sum() / wsum))
+            gnorm = float(np.linalg.norm(b))
+            rms0 = rms0 or max(rms, 1e-300)
+            g0 = g0 or max(gnorm, 1e-300)
             err = float(np.linalg.norm(dU) / max(np.linalg.norm(U), 1e-12))
-            history.append({"iter": it, "residual_rms": rms, "dU_rel": err,
-                            "dU_max": float(np.abs(dU).max())})
-            self._log(f"  it {it:3d}  residual {rms:.4e}  |dU|/|U| {err:.3e}")
-            if err < o.tol or np.abs(dU).max() < 1e-5:
+            dU_max = float(np.abs(dU).max())
+            info = {
+                "scale": scale,
+                "iter": it,
+                "residual_rms": rms,
+                "residual_rel": rms / rms0,
+                "cost": rms**2 + reg_cost,
+                "reg_cost": reg_cost,
+                "grad_rel": gnorm / g0,
+                "dU_rel": err,
+                "dU_max": dU_max * fac,
+                "n_out": n_out,
+                "time": time.perf_counter() - t_it,
+            }
+            history.append(info)
+            self._log(
+                f"  {it:3d}  {rms:.3e}  {info['residual_rel']:7.4f}  {info['cost']:.3e}  {reg_cost:.3e}"
+                f"  {info['grad_rel']:.3e}  {err:.3e}  {info['dU_max']:.3e}  {n_out:5d}  {info['time']:7.3f}"
+            )
+            stop = False
+            if o.callback is not None:
+                stop = bool(o.callback({**info, "U": U * fac}))
+            if err < o.tol or dU_max < 1e-5:
                 converged = True
                 break
-        r = to_numpy(residual(U))
-        self._log(f"  scale done in {time.perf_counter() - t0:.2f}s, converged={converged}")
+            if stop:
+                self._log("  stopped by callback")
+                break
+        r, n_out = residual(U)
+        r = to_numpy(r)
+        rms_end = float(np.sqrt(np.sum(w * r**2) / wsum))
+        self._log(
+            f"  scale {scale} done: {len(history)} iterations in {time.perf_counter() - t0:.2f}s, "
+            f"converged={converged}, final residual {rms_end:.4e}"
+            + (f" ({rms_end / rms0:.1%} of initial)" if rms0 else "")
+            + (f", {n_out} points outside the image" if n_out else "")
+        )
         return U, history, converged, {"coords": integ.coords, "residual": r, "weights": w}
 
 
