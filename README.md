@@ -1,0 +1,85 @@
+# br-dic
+
+Finite-element **digital image correlation (FE-DIC, 2D)** and **digital volume
+correlation (DVC, 3D)** in Python: image-based meshing with gmsh, global
+regularised correlation and VTK post-processing. Design inspired by UFreckles
+(Réthoré) and pyxel (Passieux): pixel-wise integration, a modified Gauss-Newton
+solver with a constant Hessian, coarse-to-fine pyramids and mechanical
+(equilibrium-gap) regularisation.
+
+## Setup (uv)
+
+```bash
+uv sync                   # core: numpy/scipy/scikit-image/gmsh/vtk/pyvista/numba/h5py
+uv sync --extra mkl       # + Intel MKL PARDISO sparse solver (multi-threaded)
+uv sync --extra gpu       # + CuPy (CUDA 12) for GPU interpolation / sparse products
+uv run br-dic-info        # which accelerations are active
+uv run pytest             # test-suite
+```
+
+## Package layout
+
+| submodule | contents |
+|---|---|
+| `br_dic.image` | `Image` (device-resident, cubic B-spline / Numba-linear interpolation), I/O (TIFF stacks, PNG, **HDF5**, NPY, raw), `rescale`, `resize`, `bin_image`, `crop`, `normalize`, `gamma`, `equalize_hist`, `clahe`, `gaussian`, `median`, `unsharp_mask`, `speckle_pattern`, `warp_image` |
+| `br_dic.meshing` | `Mesh` (tri3/quad4/tet4/hex8, mixed), `segment`, `contours_2d` (marching squares) + `nest_polygons`, `surface_3d` (marching cubes), `mesh_image_2d` / `mesh_image_3d` (gmsh), `structured_mesh` |
+| `br_dic.correlation` | `DIC`/`correlate`, `DICOptions`, regularisations `tikhonov`, `laplacian`, `equilibrium_gap`, `SparseSolver` |
+| `br_dic.postprocessing` | strains (small / Green-Lagrange / Hencky), equivalent & principal strains, residual maps, `.vtu`/`.vti`/`.pvd` export, HDF5 results, pyvista & matplotlib plots |
+
+Coordinates are pixels in `(x, y[, z])` order, `x` along the last array axis.
+Displacement vectors are component-blocked: `U = [ux(nodes), uy(nodes), (uz)]`;
+use `mesh.nodal(U)` for an `(n_nodes, ndim)` array.
+
+## Minimal example
+
+```python
+from br_dic import image as im, meshing, postprocessing as post
+from br_dic.correlation import correlate
+
+f = im.normalize(im.load_image("ref.tif"))         # 2D image or 3D stack
+g = im.normalize(im.load_image("def.tif"))
+mask = meshing.segment(f, sigma=2, hole_size=500)   # material mask
+mesh = meshing.mesh_image_2d(mask, element_size=12)  # mesh_image_3d for volumes
+
+res = correlate(f, g, mesh, scales=3,
+                regularization="equilibrium_gap", reg_length=30)
+post.write_vtu("result.vtu", mesh, res.U)            # open in ParaView
+post.save_result("result.h5", res)
+```
+
+See `examples/` for complete 2D and 3D pipelines (`dic2d_plate_with_hole.py`,
+`dvc3d_porous_sphere.py`) and `show_results_*.py` for the result figures.
+
+## Algorithm
+
+For nodal displacements `U`, minimise
+`sum_p w_p [f(x_p) - g(x_p + u(x_p))]^2 + a U^T L U`.
+
+* Integration points: every element is sub-sampled in its reference frame at
+  roughly one point per pixel; `phi` (sparse, points x nodes) interpolates `U`.
+* Modified Gauss-Newton: `H = (grad f . phi)^T W (grad f . phi)` is assembled and
+  factorised **once**; each iteration only interpolates `g` and does sparse
+  products.
+* Brightness/contrast correction: zero-mean, unit-std normalisation over the ROI.
+* Multiscale: 2x-binned pyramid. Coarse levels are always regularised
+  (`coarse_reg_length`) to stabilise them.
+* Regularisation weight from the length `l0` by plane-wave normalisation;
+  `laplacian` and `equilibrium_gap` act on interior nodes and are completed by
+  a Laplace-Beltrami term along the boundary.
+* `init_translation=True` gives a rigid FFT phase-correlation initial guess.
+
+## Hardware acceleration
+
+* **GPU (CuPy)**: images, B-spline coefficients, interpolation and every
+  point-wise sparse product stay on the device (`BRDIC_DEVICE=gpu|cpu|auto`).
+* **CPU**: Numba-parallel linear interpolation (`interp_order=1`), MKL PARDISO
+  for the FE system, multi-threaded gmsh (HXT tetrahedral mesher).
+* The FE system (size = number of DOFs) is always solved on the CPU.
+
+## Limitations / next steps
+
+* Linear elements only (no tri6/tet10 yet); small-strain regularisation.
+* Integration in 3D builds a points x nodes sparse matrix: for very large volumes
+  (> ~1e8 voxels in the ROI) bin the volume or lower `density`.
+* The hole/edge of a segmented ROI should sit slightly inside the speckled
+  material: pixels from the background degrade nearby nodes.

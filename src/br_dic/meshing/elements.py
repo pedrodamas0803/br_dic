@@ -1,0 +1,158 @@
+"""Linear finite-element library: shape functions, quadrature and pixel sampling.
+
+Node orderings follow gmsh (and coincide with VTK for these linear elements).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cache
+from itertools import permutations
+
+import numpy as np
+
+# ------------------------------------------------------------------ simplices
+
+
+def _simplex_N(xi):
+    return np.column_stack([1.0 - xi.sum(axis=1), xi])
+
+
+def _simplex_dN(dim):
+    d = np.vstack([-np.ones(dim), np.eye(dim)])
+
+    def f(xi):
+        return np.broadcast_to(d, (len(xi), dim + 1, dim)).copy()
+
+    return f
+
+
+# ---------------------------------------------------------------- tensor box
+
+_QUAD_SIGNS = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]], float)
+_HEX_SIGNS = np.array(
+    [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+     [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], float
+)  # fmt: skip
+
+
+def _box_N(signs):
+    def f(xi):
+        return np.prod(1.0 + xi[:, None, :] * signs[None], axis=2) / len(signs)
+
+    return f
+
+
+def _box_dN(signs):
+    dim = signs.shape[1]
+
+    def f(xi):
+        fac = 1.0 + xi[:, None, :] * signs[None]  # (p, n, d)
+        out = np.empty_like(fac)
+        for d in range(dim):
+            others = np.prod(np.delete(fac, d, axis=2), axis=2)
+            out[:, :, d] = signs[None, :, d] * others
+        return out / len(signs)
+
+    return f
+
+
+# ----------------------------------------------------------------- sampling
+
+
+@cache
+def _tri_samples(n: int):
+    pts = []
+    for i in range(n):
+        for j in range(n - i):
+            pts.append(((i + 1 / 3) / n, (j + 1 / 3) / n))
+            if i + j < n - 1:
+                pts.append(((i + 2 / 3) / n, (j + 2 / 3) / n))
+    pts = np.array(pts)
+    return pts, np.full(len(pts), 0.5 / len(pts))
+
+
+@cache
+def _tet_samples(n: int):
+    c = (np.arange(n) + 0.5) / n
+    g = np.stack(np.meshgrid(c, c, c, indexing="ij"), -1).reshape(-1, 3)
+    g = g[g.sum(axis=1) < 1.0]
+    if len(g) == 0:
+        g = np.full((1, 3), 0.25)
+    return g, np.full(len(g), (1 / 6) / len(g))
+
+
+@cache
+def _box_samples(n: int, dim: int):
+    c = -1.0 + (2 * np.arange(n) + 1.0) / n
+    g = np.stack(np.meshgrid(*([c] * dim), indexing="ij"), -1).reshape(-1, dim)
+    return g, np.full(len(g), 2.0**dim / len(g))
+
+
+def _box_gauss(dim):
+    a = 1 / np.sqrt(3)
+    g = np.stack(np.meshgrid(*([[-a, a]] * dim), indexing="ij"), -1).reshape(-1, dim)
+    return g, np.ones(len(g))
+
+
+# --------------------------------------------------------------- definitions
+
+
+@dataclass(frozen=True)
+class ElementType:
+    name: str
+    dim: int
+    n_nodes: int
+    vtk_id: int
+    gmsh_id: int
+    shape: Callable[[np.ndarray], np.ndarray]  # (p, dim) -> (p, n)
+    dshape: Callable[[np.ndarray], np.ndarray]  # (p, dim) -> (p, n, dim)
+    samples: Callable[[int], tuple[np.ndarray, np.ndarray]]  # n subdiv -> pts, weights
+    gauss: tuple[np.ndarray, np.ndarray]
+    centroid: np.ndarray
+    facets: tuple[tuple[int, ...], ...]
+    edges: tuple[tuple[int, int], ...]
+
+
+ELEMENTS: dict[str, ElementType] = {
+    "tri3": ElementType(
+        "tri3", 2, 3, 5, 2, _simplex_N, _simplex_dN(2), _tri_samples,
+        (np.array([[1 / 3, 1 / 3]]), np.array([0.5])), np.array([1 / 3, 1 / 3]),
+        ((0, 1), (1, 2), (2, 0)), ((0, 1), (1, 2), (2, 0)),
+    ),
+    "quad4": ElementType(
+        "quad4", 2, 4, 9, 3, _box_N(_QUAD_SIGNS), _box_dN(_QUAD_SIGNS),
+        lambda n: _box_samples(n, 2), _box_gauss(2), np.zeros(2),
+        ((0, 1), (1, 2), (2, 3), (3, 0)), ((0, 1), (1, 2), (2, 3), (3, 0)),
+    ),
+    "tet4": ElementType(
+        "tet4", 3, 4, 10, 4, _simplex_N, _simplex_dN(3), _tet_samples,
+        (np.array([[0.25, 0.25, 0.25]]), np.array([1 / 6])), np.full(3, 0.25),
+        ((0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)),
+        ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)),
+    ),
+    "hex8": ElementType(
+        "hex8", 3, 8, 12, 5, _box_N(_HEX_SIGNS), _box_dN(_HEX_SIGNS),
+        lambda n: _box_samples(n, 3), _box_gauss(3), np.zeros(3),
+        ((0, 3, 2, 1), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7), (4, 5, 6, 7)),
+        ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
+         (0, 4), (1, 5), (2, 6), (3, 7)),
+    ),
+}  # fmt: skip
+
+GMSH_TO_ELEMENT = {e.gmsh_id: name for name, e in ELEMENTS.items()}
+VTK_TO_ELEMENT = {e.vtk_id: name for name, e in ELEMENTS.items()}
+
+# Kuhn decomposition of a hex8 (gmsh ordering) into 6 tets sharing the 0-6 diagonal.
+_HEX_BITS = {tuple(((s + 1) // 2).astype(int)): i for i, s in enumerate(_HEX_SIGNS)}
+HEX_TO_TETS = np.array(
+    [
+        [_HEX_BITS[(0, 0, 0)]]
+        + [
+            _HEX_BITS[tuple(int(a in perm[: k + 1]) for a in range(3))]
+            for k in range(3)
+        ]
+        for perm in permutations(range(3))
+    ]
+)
