@@ -9,5 +9,8 @@ wheels/
 # Virtual environments
 .venv
 
+# Jupyter
+.ipynb_checkpoints/
+
 # example outputs
 examples/output/

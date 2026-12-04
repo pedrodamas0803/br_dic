@@ -13,6 +13,8 @@ solver with a constant Hessian, coarse-to-fine pyramids and mechanical
 uv sync                   # core: numpy/scipy/scikit-image/gmsh/vtk/pyvista/numba/h5py
 uv sync --extra mkl       # + Intel MKL PARDISO sparse solver (multi-threaded)
 uv sync --extra gpu       # + CuPy (CUDA 12) for GPU interpolation / sparse products
+uv sync --extra jupyter   # + Jupyter Notebook/Lab, ipympl, interactive pyvista (trame)
+uv run jupyter lab        # or: uv run jupyter notebook
 uv run br-dic-info        # which accelerations are active
 uv run pytest             # test-suite
 ```
@@ -70,8 +72,36 @@ res = correlate(f, g, mesh, scales=3, callback=mon)    # window updates live
 post.plot_convergence(res)                             # or afterwards
 ```
 
+### Jupyter notebooks
+
+With the `jupyter` extra (`pip install "br-dic[jupyter]"`) everything works in a
+notebook (JupyterLab, VS Code): `ConvergenceMonitor` redraws in the running
+cell's output, the matplotlib plots (`Mesh.plot`, `plot_convergence`,
+`plot_residual`) show inline (or zoomable with `%matplotlib widget`), and
+`plot_field` shows an interactive 3D view. For volumes, `plot_mesh_slices(mesh,
+volume)` draws the mesh over three orthogonal slices (`style="slices"` for the
+element cross-sections on each slice, `U=res.U, field="E_zz"` to colour them). Choose how pyvista renders with
+`pv.set_jupyter_backend("trame")` (interactive, needs the kernel), `"html"`
+(interactive, kept in the saved notebook) or `"static"` (PNG).
+
+### Pre-alignment and warm start
+
+For large rigid offsets between the images, set an initial translation by hand
+on the middle slices (notebook widget: sliders, overlay / difference /
+checkerboard views, an FFT "auto" button) and start the correlation from it:
+
+```python
+from br_dic import PreAligner
+al = PreAligner(f, g)                     # last line of a cell: shows the widget
+res = correlate(f, g, mesh, warm_start=al, scales=2, ...)
+```
+
+`warm_start` also takes a translation `(dx, dy[, dz])`, nodal displacements,
+a previous `DICResult` on the same mesh, or a function `u(points)`.
+
 See `examples/` for complete 2D and 3D pipelines (`dic2d_plate_with_hole.py`,
-`dvc3d_porous_sphere.py`) and `show_results_*.py` for the result figures.
+`dvc3d_porous_sphere.py`), the same 2D pipeline as a notebook
+(`dic2d_plate_with_hole.ipynb`), and `show_results_*.py` for the result figures.
 
 ## Algorithm
 
@@ -89,7 +119,8 @@ For nodal displacements `U`, minimise
 * Regularisation weight from the length `l0` by plane-wave normalisation;
   `laplacian` and `equilibrium_gap` act on interior nodes and are completed by
   a Laplace-Beltrami term along the boundary.
-* `init_translation=True` gives a rigid FFT phase-correlation initial guess.
+* `init_translation=True` (the default) gives a rigid FFT phase-correlation
+  initial guess; pass `init_translation=False` to start from zero.
 
 ## Hardware acceleration
 

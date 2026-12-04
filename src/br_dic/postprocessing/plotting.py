@@ -22,15 +22,55 @@ def plot_field(
     plotter: pv.Plotter | None = None,
     **kw,
 ):
-    """Plot a displacement/strain field (``U_x``, ``U_mag``, ``E_xx``, ``E_eq``...).
+    """Plot a displacement or strain field on the mesh with pyvista.
 
     2D results are shown in image orientation (y pointing down), optionally on
-    top of ``image``. 3D results show the outer surface; use ParaView on the
-    exported .vtu for clipping/slicing.
+    top of ``image``. 3D results show the outer surface; use
+    :func:`plot_mesh_slices` or ParaView on the exported .vtu for
+    clipping/slicing.
+
+    Parameters
+    ----------
+    mesh : Mesh
+    U : ndarray, shape (n_dofs,)
+        Component-blocked DOF vector.
+    field : str
+        Name of a field built by :func:`result_to_pyvista`: ``D_x``, ``D_y``,
+        ``D_z``, ``D_mag`` (full displacement), ``U_x``, ``U_y``, ``U_z``,
+        ``U_mag`` (rigid body motion removed), ``E_xx``, ``E_yy``, ``E_xy``,
+        ... (small strains, averaged to the nodes), ``E_eq``.
+    deform_scale : float
+        If non-zero, draw the mesh displaced by ``deform_scale * D`` (the full
+        displacement).
+    image : array or Image, optional
+        Grey image drawn underneath (meant for 2D; a 3D volume would be shown
+        as an opaque block hiding the mesh).
+    cmap : str
+        Colormap of the field.
+    show_edges : bool
+        Draw element edges.
+    screenshot : str, optional
+        Save the rendered view to this image file (only without ``plotter``).
+    off_screen : bool, optional
+        Render without opening a window; default ``True`` when a
+        ``screenshot`` is requested, else ``False``.
+    plotter : pyvista.Plotter, optional
+        Existing plotter to draw into (see below).
+    **kw
+        Passed to ``Plotter.add_mesh`` for the field (e.g. ``clim``,
+        ``scalar_bar_args``).
+
+    Returns
+    -------
+    pyvista.Plotter or None
+        Without ``plotter`` the scene is shown (in a notebook: in the cell
+        output, see ``pyvista.set_jupyter_backend``) and closed, and ``None``
+        is returned. With ``plotter`` the field is added to it and it is
+        returned unshown, for the caller to add more and call ``show()``.
     """
     grid = result_to_pyvista(mesh, U)
     if deform_scale:
-        grid = grid.warp_by_vector("U", factor=deform_scale)
+        grid = grid.warp_by_vector("D", factor=deform_scale)
     off_screen = bool(screenshot) if off_screen is None else off_screen
     p = plotter or pv.Plotter(off_screen=off_screen)
     if image is not None:
@@ -43,6 +83,114 @@ def plot_field(
         p.reset_camera()
     if plotter is None:
         p.show(screenshot=screenshot)
+        return None
+    return p
+
+
+def plot_mesh_slices(
+    mesh: Mesh,
+    image,
+    origin=None,
+    style: str = "wireframe",
+    U: np.ndarray | None = None,
+    field: str | None = None,
+    deform_scale: float = 0.0,
+    cmap: str = "turbo",
+    clim=None,
+    color: str = "orange",
+    line_width: float = 1.0,
+    opacity: float = 1.0,
+    screenshot: str | None = None,
+    off_screen: bool | None = None,
+    plotter: pv.Plotter | None = None,
+    **kw,
+):
+    """Show a 3D mesh over three orthogonal slices of a volume, to check that they match.
+
+    Parameters
+    ----------
+    mesh : Mesh
+        3D mesh, in the voxel coordinates of ``image``.
+    image : array or Image
+        Volume ``[z, y, x]``, drawn as three grey orthogonal slices.
+    origin : tuple of float, optional
+        ``(x, y, z)`` where the slices cross; default the volume centre.
+    style : {"wireframe", "slices"}
+        ``"wireframe"``: all element edges in 3D. ``"slices"``: the mesh cut
+        by the same three planes, i.e. the element cross-sections lying on each
+        image slice (clearer for large meshes).
+    U : ndarray, optional
+        DOF vector; needed for ``field`` and ``deform_scale``.
+    field : str, optional
+        With ``style="slices"``, colour the cuts by this result field
+        (``U_mag``, ``U_z``, ``E_zz``, ``E_eq``... see
+        :func:`result_to_pyvista`). Ignored with ``"wireframe"``.
+    deform_scale : float
+        If non-zero (and ``U`` given), warp the mesh by ``deform_scale * u``.
+    cmap, clim
+        Colormap and colour range of ``field``.
+    color : str
+        Colour of the mesh lines.
+    line_width : float
+        Width of the mesh lines.
+    opacity : float
+        Opacity of the mesh / coloured cuts over the image.
+    screenshot, off_screen, plotter
+        As in :func:`plot_field`.
+    **kw
+        Passed to the mesh's ``add_mesh`` (e.g. ``scalar_bar_args``).
+
+    Returns
+    -------
+    pyvista.Plotter or None
+        Shown and closed without ``plotter`` (returns ``None``); with
+        ``plotter`` the actors are added to it and it is returned unshown,
+        like :func:`plot_field`.
+
+    Raises
+    ------
+    ValueError
+        For a 2D mesh or image, an unknown ``style``, or ``field`` without
+        ``U``.
+    """
+    if mesh.ndim != 3:
+        raise ValueError("plot_mesh_slices is for 3D meshes; use Mesh.plot(image=...) in 2D")
+    if style not in ("wireframe", "slices"):
+        raise ValueError(f"style must be 'wireframe' or 'slices', not {style!r}")
+    if field is not None and U is None:
+        raise ValueError("field needs U")
+    a = image.numpy() if hasattr(image, "numpy") else np.asarray(image)
+    if a.ndim != 3:
+        raise ValueError("image must be a 3D volume [z, y, x]")
+    img = image_to_pyvista(a.astype(np.float32))
+    origin = tuple(img.center if origin is None else origin)
+    grid = mesh.to_pyvista() if U is None else result_to_pyvista(mesh, U)
+    if deform_scale and U is not None:
+        grid = grid.warp_by_vector("D", factor=deform_scale)
+
+    x0, y0, z0 = origin
+    off_screen = bool(screenshot) if off_screen is None else off_screen
+    p = plotter or pv.Plotter(off_screen=off_screen)
+    p.add_mesh(img.slice_orthogonal(x=x0, y=y0, z=z0), cmap="gray", show_scalar_bar=False)
+    if style == "wireframe":
+        actor = p.add_mesh(grid.extract_all_edges(), color=color, line_width=line_width, opacity=opacity,
+                           **kw)
+    else:
+        cut = grid.slice_orthogonal(x=x0, y=y0, z=z0)
+        if field is None:
+            actor = p.add_mesh(cut, style="wireframe", color=color, line_width=line_width,
+                               opacity=opacity, **kw)
+        else:
+            actor = p.add_mesh(cut, scalars=field, cmap=cmap, clim=clim, opacity=opacity,
+                               show_edges=True, edge_color=color, line_width=line_width, **kw)
+    # mesh lines/cuts lying on the image slices: draw them in front instead of z-fighting
+    actor.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+    actor.mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-2, -2)
+    actor.mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-2, -2)
+    p.show_axes()
+    if plotter is None:
+        p.show(screenshot=screenshot)
+        return None
     return p
 
 
@@ -60,12 +208,29 @@ CONVERGENCE_LABELS = {
 
 
 def plot_convergence(history, metrics=("residual_rms", "grad_rel", "dU_rel"), axes=None, tol=None):
-    """Convergence curves of a correlation, one panel per metric.
+    """Plot the convergence curves of a correlation, one panel per metric.
 
-    ``history`` is a :class:`DICResult`, its ``history`` list, or the ``history``
-    dict of :func:`load_result`. Iterations of all scales are drawn end to end,
-    with a dashed line where the pyramid level changes. ``tol`` draws the
-    convergence threshold on the ``dU_rel`` panel.
+    Iterations of all scales are drawn end to end, one colour per pyramid
+    level, with a dashed line where the level changes. Panels use a log scale
+    when all values are positive (except ``n_out`` and ``time``).
+
+    Parameters
+    ----------
+    history : DICResult, list of dict, or dict of arrays
+        A :class:`DICResult` (or anything with a ``history`` attribute, such
+        as a :class:`ConvergenceMonitor`), its ``history`` list, or the
+        ``history`` dict of :func:`load_result`.
+    metrics : sequence of str
+        History keys to plot (see :class:`DICResult`); labels come from
+        :data:`CONVERGENCE_LABELS`.
+    axes : sequence of matplotlib Axes, optional
+        One axis per metric to draw into; default: a new pyplot figure.
+    tol : float, optional
+        Draws the convergence threshold on the ``dU_rel`` panel.
+
+    Returns
+    -------
+    ndarray of Axes
     """
     import matplotlib.pyplot as plt
 
@@ -99,7 +264,33 @@ def plot_convergence(history, metrics=("residual_rms", "grad_rel", "dU_rel"), ax
 
 
 def plot_residual(result, ax=None, cmap="RdBu_r", vmax: float | None = None):
-    """Matplotlib map of the 2D correlation residual."""
+    """Show the final residual map of a 2D correlation with matplotlib.
+
+    Zones of high residual show where the displacement model does not explain
+    the images (cracks, out-of-plane motion, reflections, poor convergence).
+
+    Parameters
+    ----------
+    result : DICResult
+        A 2D result (uses :meth:`DICResult.residual_image`).
+    ax : matplotlib.axes.Axes, optional
+        Default: the current axes.
+    cmap : str
+        Diverging colormap, centred on 0.
+    vmax : float, optional
+        Colour range ``[-vmax, vmax]``; default the 99th percentile of
+        ``|residual|``.
+
+    Returns
+    -------
+    matplotlib.axes.Axes
+        With a colour bar and the residual RMS in the title.
+
+    Raises
+    ------
+    ValueError
+        For a 3D result.
+    """
     import matplotlib.pyplot as plt
 
     r = result.residual_image()

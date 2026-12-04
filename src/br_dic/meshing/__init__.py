@@ -1,7 +1,7 @@
 """Meshing: element library, Mesh class, image segmentation, marching squares/cubes
 and gmsh-based unstructured meshing."""
 
-from .contours import contours_2d, nest_polygons, polygon_area, segment, surface_3d
+from .contours import contours_2d, envelope, nest_polygons, polygon_area, segment, surface_3d
 from .elements import ELEMENTS, ElementType
 from .gmsh_mesher import (
     gmsh_session,
@@ -20,6 +20,7 @@ __all__ = [
     "IntegrationData",
     "Mesh",
     "contours_2d",
+    "envelope",
     "gmsh_session",
     "mesh_image_2d",
     "mesh_image_3d",

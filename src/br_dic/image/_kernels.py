@@ -12,6 +12,9 @@ from numba import njit, prange
 
 @njit(parallel=True, fastmath=True, cache=True)
 def _bilinear(img, coords, out):
+    """Bilinear interpolation of a 2D ``img[y, x]`` at ``coords`` (n, 2) in
+    ``(x, y)`` order, written into ``out`` (n,). Parallel over points; points
+    outside the image take the value at the nearest border (clamping)."""
     ny, nx = img.shape
     for p in prange(coords.shape[0]):
         x = min(max(coords[p, 0], 0.0), nx - 1.0)
@@ -28,6 +31,9 @@ def _bilinear(img, coords, out):
 
 @njit(parallel=True, fastmath=True, cache=True)
 def _trilinear(img, coords, out):
+    """Trilinear interpolation of a 3D ``img[z, y, x]`` at ``coords`` (n, 3) in
+    ``(x, y, z)`` order, written into ``out`` (n,). Parallel over points; points
+    outside the volume take the value at the nearest border (clamping)."""
     nz, ny, nx = img.shape
     for p in prange(coords.shape[0]):
         x = min(max(coords[p, 0], 0.0), nx - 1.0)
@@ -47,7 +53,33 @@ def _trilinear(img, coords, out):
 
 
 def interp_linear(img: np.ndarray, coords: np.ndarray) -> np.ndarray:
-    img = np.ascontiguousarray(img)
+    """Linear interpolation of a 2D/3D image at arbitrary points, multi-threaded.
+
+    Parameters
+    ----------
+    img : ndarray
+        Image ``[y, x]`` or volume ``[z, y, x]`` (NumPy, CPU). Must have at
+        least 2 pixels along each axis.
+    coords : ndarray, shape (n, ndim)
+        Points in ``(x, y[, z])`` pixel coordinates.
+
+    Returns
+    -------
+    ndarray, shape (n,)
+        Interpolated values, same dtype as ``img``. Points outside the image
+        are clamped to its border (unlike the spline path of
+        :meth:`Image.interp`, which mirrors).
+
+    Raises
+    ------
+    ValueError
+        If ``img`` is not 2D or 3D.
+
+    Notes
+    -----
+    The first call compiles the kernels (cached on disk afterwards).
+    """
+    img =np.ascontiguousarray(img)
     coords = np.ascontiguousarray(coords, dtype=np.float64)
     out = np.empty(coords.shape[0], dtype=img.dtype)
     if img.ndim == 2:

@@ -19,13 +19,13 @@ p = (grid.points + 0.5) * 2 - 0.5 - N / 2
 u_true = np.column_stack([0.003 * p[:, 0] - 0.01 * p[:, 1],
                           0.003 * p[:, 1] + 0.01 * p[:, 0],
                           -0.01 * p[:, 2] + 0.5]) / 2  # fmt: skip
-grid.point_data["error"] = np.linalg.norm(grid.point_data["U"] - u_true, axis=1)
+grid.point_data["error"] = np.linalg.norm(grid.point_data["D"] - u_true, axis=1)
 
 clip = grid.clip(normal="y", origin=grid.center, invert=False)
 sbar = {"vertical": False, "position_x": 0.2, "width": 0.6}
 p = pv.Plotter(shape=(2, 2), off_screen=True, window_size=(1400, 1200))
 views = [
-    ("U_mag", "retrieved |u| [vox]", "turbo", None),
+    ("D_mag", "retrieved |u| [vox]", "turbo", None),
     ("E_zz", "E_zz Green-Lagrange (imposed ~ -0.01)", "coolwarm", (-0.02, 0.0)),
     ("error", "|error| vs imposed [vox]", "magma", (0.0, 0.1)),
 ]

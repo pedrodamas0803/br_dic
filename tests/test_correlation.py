@@ -96,6 +96,30 @@ def test_convergence_feedback(pair2d, capsys):
     assert res2.iterations == 2 and not res2.converged
 
 
+def test_options_object_is_not_modified(pair2d):
+    from br_dic import DICOptions
+
+    f, g, _ = pair2d
+    m = structured_mesh(((40, 216), (40, 216)), 16)
+    opts = DICOptions(verbose=False)
+    dic = DIC(f, g, m, opts, max_iter=3)
+    assert dic.opts.max_iter == 3 and opts.max_iter == DICOptions().max_iter
+
+
+def test_monitor_draws_last_iterations(pair2d):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from br_dic import ConvergenceMonitor
+
+    f, g, _ = pair2d
+    m = structured_mesh(((40, 216), (40, 216)), 16)
+    mon = ConvergenceMonitor(every=1000, notebook=False)
+    res = correlate(f, g, m, verbose=False, callback=mon)
+    assert len(res.history) < 1000  # so only finalize() can have drawn
+    assert mon.figure is not None and mon._n_drawn == len(res.history)
+
+
 def test_dvc3d_affine():
     f = speckle_pattern((48, 52, 56), grain=1.5, seed=4)
     u = affine([0.8, -0.4, 0.3], 0.01 * np.eye(3))
@@ -111,3 +135,66 @@ def test_image_interp_matches():
     for order in (1, 3):
         v = Image(a, order=order).interp(pts)
         assert np.isclose(v[0], a[20, 10], atol=1e-5)
+
+
+def test_prealign_and_warm_start():
+    from br_dic import image as im
+    from br_dic.correlation import (
+        PreAlignment,
+        auto_translation,
+        initial_displacement,
+        slice_pair,
+    )
+
+    N = 48
+    f = im.speckle_pattern((N, N, N), grain=2.0, seed=3).astype(np.float32)
+    t = np.array([7.0, -4.0, 9.0])  # (x, y, z): large, rigid
+
+    def u(p):
+        return np.broadcast_to(t, p.shape) + 0.005 * (p - N / 2)
+
+    g = im.warp_image(f, u, order=3)
+
+    # slices of g sampled at x + t match f's
+    fs, gs = slice_pair(f, g, t, axis=0)
+    ok = np.isfinite(gs)
+    assert np.corrcoef(fs[ok], gs[ok])[0, 1] > 0.95
+    fs0, gs0 = slice_pair(f, g, np.zeros(3), axis=0)
+    assert np.corrcoef(fs0.ravel(), np.nan_to_num(gs0).ravel())[0, 1] < 0.3
+    assert np.allclose(auto_translation(f, g), t, atol=0.5)
+
+    m = structured_mesh(((12, 36), (12, 36), (12, 36)), 6, element="hex8")
+    for ws in (t, PreAlignment(t), np.tile(t, (m.n_nodes, 1)), lambda p: np.tile(t, (len(p), 1))):
+        assert np.allclose(m.nodal(initial_displacement(ws, m)), t)
+    with pytest.raises(ValueError):
+        initial_displacement(np.zeros(5), m)
+
+    kw = {"scales": 1, "max_iter": 30, "regularization": "tikhonov", "reg_length": 20, "verbose": False}
+    cold = correlate(f, g, m, **kw)
+    warm = correlate(f, g, m, warm_start=PreAlignment(t + 0.6), **kw)
+    err = lambda r: np.abs(r.displacement - u(m.nodes)).max()  # noqa: E731
+    assert err(warm) < 0.05 < err(cold)
+    again = correlate(f, g, m, warm_start=warm, **kw)  # previous result on the same mesh
+    assert again.iterations <= 3 and err(again) < 0.05
+    with pytest.raises(ValueError):
+        correlate(f, g, m, U0=warm.U, warm_start=warm, **kw)
+
+
+def test_prealigner_widget():
+    pytest.importorskip("ipywidgets")
+    from br_dic import image as im
+    from br_dic.correlation import PreAligner
+
+    f = im.speckle_pattern((32, 40, 36), grain=2.0, seed=4).astype(np.float32)
+    g = im.warp_image(f, lambda p: np.broadcast_to([3.0, -2.0, 1.5], p.shape), order=3)
+    al = PreAligner(f, g)
+    assert np.allclose(al.translation, 0) and al._image.value[:4] == b"\x89PNG"
+    bad = al.mismatch()
+    al.translation = (3.0, -2.0, 1.5)
+    assert al.mismatch() < 0.5 * bad
+    assert np.allclose(al.result.translation, [3.0, -2.0, 1.5])
+    for mode in ("difference", "checkerboard"):
+        al._mode.value = mode
+    al2 = PreAligner(f, g, auto=True)
+    assert np.allclose(al2.translation, [3.0, -2.0, 1.5], atol=0.5)
+    PreAligner(f[0], g[0])  # 2D

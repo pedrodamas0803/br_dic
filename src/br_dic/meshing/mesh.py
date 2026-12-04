@@ -18,9 +18,22 @@ from .elements import ELEMENTS, VTK_TO_ELEMENT
 
 @dataclass
 class IntegrationData:
-    """Integration points of a mesh for the DIC functional.
+    """Integration points of a mesh for the DIC functional (see
+    :meth:`Mesh.integration_points`).
 
-    ``phi`` maps nodal values to point values: ``u_c(points) = phi @ U_c``.
+    Attributes
+    ----------
+    coords : ndarray, shape (n_points, ndim)
+        Point positions in pixels, ``(x, y[, z])``.
+    weights : ndarray, shape (n_points,)
+        Area (2D) or volume (3D) each point stands for, in pixels; they sum
+        to the mesh area/volume.
+    phi : scipy.sparse.csr_matrix, shape (n_points, n_nodes)
+        Shape-function values: maps nodal values to point values, so one
+        displacement component is ``u_c(points) = phi @ U_c``.
+    element : ndarray of int, shape (n_points,)
+        Index of the cell containing each point, cells numbered in
+        ``mesh.cells`` order (types concatenated).
     """
 
     coords: np.ndarray  # (np, ndim) physical coords, (x, y[, z])
@@ -30,9 +43,12 @@ class IntegrationData:
 
     @property
     def n_points(self) -> int:
+        """Number of integration points."""
         return len(self.weights)
 
     def subset(self, mask: np.ndarray) -> IntegrationData:
+        """New :class:`IntegrationData` keeping only the points selected by
+        ``mask`` (boolean or index array), e.g. those inside the image."""
         return IntegrationData(
             self.coords[mask], self.weights[mask], self.phi[mask].tocsr(), self.element[mask]
         )
@@ -41,10 +57,33 @@ class IntegrationData:
 class Mesh:
     """Unstructured mesh of linear elements (tri3, quad4, tet4, hex8; mixed allowed).
 
+    Nodes are in image pixel coordinates (see :mod:`br_dic.image.image`), so
+    the mesh overlays the reference image directly.
+
     Parameters
     ----------
-    nodes : (n_nodes, ndim) array, coordinates in pixels, (x, y[, z]) order.
-    cells : dict ``{element name: (n_cells, n_nodes_per_cell) int array}``.
+    nodes : array-like, shape (n_nodes, ndim)
+        Node coordinates in pixels, ``(x, y[, z])`` order; ``ndim`` is 2 or 3.
+    cells : dict
+        ``{element name: (n_cells, n_nodes_per_cell) int array}`` of
+        zero-based node indices, with gmsh/VTK node ordering. Element types
+        must match the dimension (tri3/quad4 in 2D, tet4/hex8 in 3D); empty
+        arrays are dropped.
+
+    Attributes
+    ----------
+    nodes : ndarray, shape (n_nodes, ndim)
+        float64 coordinates.
+    cells : dict of str to ndarray
+        int64 connectivity per element type.
+
+    Raises
+    ------
+    ValueError
+        If ``nodes`` is not ``(n, 2)`` / ``(n, 3)``, or an element type does
+        not match the dimension.
+    KeyError
+        If an element name is unknown.
     """
 
     def __init__(self, nodes, cells: dict[str, np.ndarray]):
@@ -63,18 +102,22 @@ class Mesh:
     # ---------------------------------------------------------------- basics
     @property
     def ndim(self) -> int:
+        """Space dimension, 2 or 3."""
         return self.nodes.shape[1]
 
     @property
     def n_nodes(self) -> int:
+        """Number of nodes."""
         return len(self.nodes)
 
     @property
     def n_dofs(self) -> int:
+        """Number of degrees of freedom, ``ndim * n_nodes``."""
         return self.ndim * self.n_nodes
 
     @property
     def n_cells(self) -> int:
+        """Total number of cells, all element types together."""
         return sum(len(c) for c in self.cells.values())
 
     def __repr__(self) -> str:
@@ -82,25 +125,53 @@ class Mesh:
         return f"Mesh({self.ndim}D, {self.n_nodes} nodes, {{{cells}}})"
 
     def copy(self) -> Mesh:
+        """Independent copy (nodes and connectivity duplicated)."""
         return Mesh(self.nodes.copy(), {k: v.copy() for k, v in self.cells.items()})
 
     def transformed(self, scale: float = 1.0, offset=0.0) -> Mesh:
-        """New mesh with ``nodes * scale + offset`` (same connectivity)."""
+        """New mesh with nodes ``nodes * scale + offset`` (same connectivity).
+
+        ``offset`` is a scalar or an ``(ndim,)`` vector. Used e.g. to map the
+        mesh onto a binned image. The connectivity arrays are shared with this
+        mesh, not copied.
+        """
         return Mesh(self.nodes * scale + offset, self.cells)
 
     def dofs(self, component: int, nodes=None) -> np.ndarray:
-        nodes = np.arange(self.n_nodes) if nodes is None else np.asarray(nodes)
+        """Global DOF indices of one displacement component.
+
+        Parameters
+        ----------
+        component : int
+            0 for x, 1 for y, 2 for z.
+        nodes : array-like of int, optional
+            Node indices; default all nodes.
+
+        Returns
+        -------
+        ndarray of int
+            ``component * n_nodes + nodes`` (component-blocked layout).
+        """
+        nodes =np.arange(self.n_nodes) if nodes is None else np.asarray(nodes)
         return component * self.n_nodes + nodes
 
     def nodal(self, U: np.ndarray) -> np.ndarray:
-        """Component-blocked DOF vector -> (n_nodes, ndim) array."""
+        """Convert a component-blocked DOF vector ``(n_dofs,)`` to nodal
+        vectors ``(n_nodes, ndim)``, row ``a`` being the displacement of node
+        ``a``. Returns a view when possible (no copy). Inverse of
+        :meth:`dof_vector`."""
         return np.asarray(U).reshape(self.ndim, self.n_nodes).T
 
     def dof_vector(self, u_nodal: np.ndarray) -> np.ndarray:
-        """(n_nodes, ndim) array -> component-blocked DOF vector."""
+        """Convert nodal vectors ``(n_nodes, ndim)`` to a component-blocked
+        DOF vector ``(n_dofs,)`` = ``[u_x of all nodes, u_y of all nodes[, u_z]]``.
+        Inverse of :meth:`nodal`."""
         return np.ascontiguousarray(np.asarray(u_nodal).T).ravel()
 
     def remove_unused_nodes(self) -> Mesh:
+        """New mesh without the nodes that no cell references, with the
+        connectivity renumbered accordingly (relative order of the kept nodes
+        preserved)."""
         used = np.zeros(self.n_nodes, bool)
         for conn in self.cells.values():
             used[conn.ravel()] = True
@@ -110,13 +181,16 @@ class Mesh:
 
     # -------------------------------------------------------------- geometry
     def element_lengths(self, name: str) -> np.ndarray:
-        """Largest node-to-node distance of each cell of type ``name``."""
+        """Diameter of each cell of type ``name``: the largest distance between
+        two of its nodes (the diagonal for quads/hexes), shape (n_cells,)."""
         X = self.nodes[self.cells[name]]
         d = np.linalg.norm(X[:, :, None, :] - X[:, None, :, :], axis=-1)
         return d.reshape(len(X), -1).max(axis=1)
 
     def element_size(self) -> float:
-        """Mean edge length over the whole mesh."""
+        """Mean edge length over all cells, in pixels (edges shared by
+        several cells are counted once per cell). A single characteristic
+        element size, e.g. for default regularisation lengths."""
         lengths = []
         for name, conn in self.cells.items():
             for a, b in ELEMENTS[name].edges:
@@ -124,9 +198,26 @@ class Mesh:
         return float(np.concatenate(lengths).mean())
 
     def shape_gradients(self, name: str, xi: np.ndarray):
-        """Physical shape-function gradients at reference points ``xi``.
+        """Shape-function gradients in physical (pixel) coordinates, for every
+        cell of one type.
 
-        Returns ``dNdx`` (n_cells, p, n_nodes_el, ndim) and ``detJ`` (n_cells, p).
+        Uses the isoparametric map: ``J = dx/dxi`` and
+        ``dN/dx = dN/dxi . J^-1``.
+
+        Parameters
+        ----------
+        name : str
+            Element type (a key of :attr:`cells`).
+        xi : ndarray, shape (p, ndim)
+            Points in the reference element.
+
+        Returns
+        -------
+        dNdx : ndarray, shape (n_cells, p, n_nodes_el, ndim)
+            ``[e, p, a, j] = dN_a/dx_j`` in cell ``e`` at point ``p``.
+        detJ : ndarray, shape (n_cells, p)
+            Jacobian determinants (negative for inverted cells), to turn
+            reference weights into physical areas/volumes.
         """
         et = ELEMENTS[name]
         X = self.nodes[self.cells[name]]  # (e, n, d)
@@ -138,7 +229,9 @@ class Mesh:
         return dNdx, detJ
 
     def volumes(self) -> np.ndarray:
-        """Area (2D) or volume (3D) of each cell, cells concatenated in dict order."""
+        """Area (2D) or volume (3D) of each cell in pixels, shape (n_cells,),
+        cells of each type concatenated in :attr:`cells` order (the order
+        used by all per-cell arrays, e.g. strains)."""
         out = []
         for name in self.cells:
             xi, w = ELEMENTS[name].gauss
@@ -147,9 +240,19 @@ class Mesh:
         return np.concatenate(out)
 
     def boundary_facets(self) -> np.ndarray:
-        """Node indices of facets that belong to a single cell (edges in 2D, faces in 3D).
+        """Facets on the mesh boundary (edges in 2D, faces in 3D).
 
-        Returns an object array if facets of different sizes are mixed.
+        A facet is on the boundary if exactly one cell has it (the facets of
+        all cells are compared regardless of node order). Holes and cavities
+        count as boundary too.
+
+        Returns
+        -------
+        ndarray
+            ``(n_facets, nodes_per_facet)`` int array of node indices,
+            oriented as in their cell. If facets of different sizes are mixed
+            (triangles and quads in a tet + hex mesh), a 1D object array of
+            index arrays instead.
         """
         facets = []
         for name, conn in self.cells.items():
@@ -167,7 +270,8 @@ class Mesh:
         return np.array(out, dtype=object) if len(by_size) > 1 else np.array(out)
 
     def boundary_nodes(self) -> np.ndarray:
-        """Boolean mask of nodes on the mesh boundary."""
+        """Boolean mask (n_nodes,) of the nodes on a boundary facet (outer
+        boundary, holes and cavities)."""
         mask = np.zeros(self.n_nodes, bool)
         for f in self.boundary_facets():
             mask[np.asarray(f, dtype=np.int64)] = True
@@ -175,12 +279,25 @@ class Mesh:
 
     # ----------------------------------------------------------- integration
     def integration_points(self, density: float = 1.0) -> IntegrationData:
-        """Regularly sub-sample every cell with about ``density`` points per pixel
+        """Sample every cell regularly with about ``density`` points per pixel
         length (the pixel-wise integration rule of FE-DIC).
 
         Points are generated in the reference element and mapped forward, so no
-        inverse isoparametric mapping is needed; each cell gets an
-        ``n x n (x n)`` sub-grid with ``n = ceil(cell size * density)``.
+        inverse isoparametric mapping is needed. Each cell gets a regular
+        sub-grid (:attr:`ElementType.samples`) with
+        ``n = ceil(cell diameter * density)`` points per direction, so
+        ``density=1`` gives at least one point per pixel.
+
+        Parameters
+        ----------
+        density : float
+            Points per pixel length.
+
+        Returns
+        -------
+        IntegrationData
+            Point coordinates, weights (summing to the mesh area/volume),
+            shape-function matrix and owning cell of every point.
         """
         coords, weights, rows, cols, vals, elem = [], [], [], [], [], []
         npts = 0
@@ -218,6 +335,11 @@ class Mesh:
 
     # -------------------------------------------------------------------- io
     def to_pyvista(self):
+        """Convert to a :class:`pyvista.UnstructuredGrid` (no data fields).
+
+        2D meshes get ``z = 0``. To add displacement/strain fields, use
+        :func:`br_dic.postprocessing.result_to_pyvista`.
+        """
         import pyvista as pv
 
         pts = np.zeros((self.n_nodes, 3))
@@ -231,7 +353,22 @@ class Mesh:
 
     @classmethod
     def from_pyvista(cls, grid, ndim: int | None = None) -> Mesh:
-        ndim = ndim or (2 if np.allclose(grid.points[:, 2], 0) else 3)
+        """Build a mesh from a pyvista / VTK unstructured grid.
+
+        Parameters
+        ----------
+        grid : pyvista.UnstructuredGrid
+        ndim : int, optional
+            Dimension of the mesh; default 2 if all ``z`` are 0, else 3.
+
+        Returns
+        -------
+        Mesh
+            Only the cells of that dimension and of a supported type are
+            kept (e.g. boundary lines or faces are dropped); unused nodes
+            are removed.
+        """
+        ndim =ndim or (2 if np.allclose(grid.points[:, 2], 0) else 3)
         cells = {}
         for vtk_id, conn in grid.cells_dict.items():
             name = VTK_TO_ELEMENT.get(int(vtk_id))
@@ -240,12 +377,23 @@ class Mesh:
         return cls(np.asarray(grid.points)[:, :ndim], cells).remove_unused_nodes()
 
     def write(self, path: str | Path) -> None:
-        """Write any format pyvista/VTK supports (.vtu, .vtk, ...)."""
+        """Save the mesh (geometry only) in any format pyvista/VTK can write,
+        chosen by the extension (.vtu, .vtk, ...)."""
         self.to_pyvista().save(str(path))
 
     @classmethod
     def read(cls, path: str | Path, ndim: int | None = None) -> Mesh:
-        """Read a gmsh ``.msh`` file or anything pyvista can read."""
+        """Load a mesh from a file.
+
+        Parameters
+        ----------
+        path : str or Path
+            A gmsh ``.msh`` file (read with gmsh), or anything pyvista can
+            read (.vtu, .vtk, ...).
+        ndim : int, optional
+            Dimension of the cells to keep; default: detected (highest
+            dimension for .msh, ``z == 0`` test otherwise).
+        """
         path = Path(path)
         if path.suffix.lower() == ".msh":
             from .gmsh_mesher import read_msh
@@ -256,7 +404,33 @@ class Mesh:
         return cls.from_pyvista(pv.read(str(path)), ndim)
 
     def plot(self, ax=None, image=None, U=None, scale: float = 1.0, **kw):
-        """Matplotlib overlay of a 2D mesh (optionally deformed, optionally on an image)."""
+        """Draw the edges of a 2D mesh with matplotlib, optionally deformed and over an image.
+
+        Parameters
+        ----------
+        ax : matplotlib.axes.Axes, optional
+            Axes to draw on; default the current axes.
+        image : array or Image, optional
+            Shown in grey underneath, in pixel coordinates, so the mesh lines
+            up with it.
+        U : ndarray, optional
+            DOF vector; if given, nodes are drawn at ``nodes + scale * u``.
+        scale : float
+            Amplification of the displacement.
+        **kw
+            Passed to :class:`~matplotlib.collections.LineCollection`
+            (default orange lines of width 0.6).
+
+        Returns
+        -------
+        matplotlib.axes.Axes
+            With equal aspect and the y axis pointing down, as in the image.
+
+        Raises
+        ------
+        ValueError
+            For a 3D mesh (use :func:`br_dic.postprocessing.plot_mesh_slices`).
+        """
         import matplotlib.pyplot as plt
         from matplotlib.collections import LineCollection
 
@@ -278,5 +452,6 @@ class Mesh:
         ax.set_aspect("equal")
         if image is None:
             ax.autoscale()
-            ax.invert_yaxis()
+            if not ax.yaxis_inverted():  # may already be, by imshow or an earlier call
+                ax.invert_yaxis()
         return ax

@@ -1,7 +1,8 @@
 """Finite-element DIC (2D) and DVC (3D)."""
 
-from .dic import DIC, DICOptions, DICResult, correlate, fft_translation
+from .dic import DIC, DICOptions, DICResult, correlate, fft_translation, initial_displacement
 from .monitor import ConvergenceMonitor
+from .prealign import PreAligner, PreAlignment, auto_translation, render_alignment, slice_pair
 from .regularization import (
     equilibrium_gap_operator,
     laplacian_matrix,
@@ -17,13 +18,19 @@ __all__ = [
     "DIC",
     "DICOptions",
     "DICResult",
+    "PreAligner",
+    "PreAlignment",
     "SparseSolver",
+    "auto_translation",
     "correlate",
     "equilibrium_gap_operator",
     "fft_translation",
+    "initial_displacement",
     "laplacian_matrix",
     "plane_wave_weight",
     "regularization_operator",
+    "render_alignment",
+    "slice_pair",
     "stiffness_matrix",
     "tikhonov_operator",
 ]

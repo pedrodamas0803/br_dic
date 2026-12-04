@@ -11,7 +11,7 @@ postprocessing  strains, residuals, VTK/ParaView export, HDF5 results
 
 from . import correlation, image, meshing, postprocessing
 from .backend import get_backend, gpu_available, info
-from .correlation import DIC, ConvergenceMonitor, DICOptions, DICResult, correlate
+from .correlation import DIC, ConvergenceMonitor, DICOptions, DICResult, PreAligner, correlate
 from .image import Image
 from .meshing import Mesh
 
@@ -22,6 +22,7 @@ __all__ = [
     "DIC",
     "DICOptions",
     "DICResult",
+    "PreAligner",
     "Image",
     "Mesh",
     "correlate",

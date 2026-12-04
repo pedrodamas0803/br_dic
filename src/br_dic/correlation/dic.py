@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import scipy.sparse as sp
@@ -33,25 +33,73 @@ from .solvers import SparseSolver
 
 @dataclass
 class DICOptions:
-    """Settings of :class:`DIC`.
+    """Settings of :class:`DIC` (also accepted as keyword arguments by
+    :func:`correlate` and :class:`DIC`).
 
-    regularization : None, ``"tikhonov"``, ``"laplacian"`` or ``"equilibrium_gap"``.
-    reg_length : regularisation length ``l0`` in pixels (required if regularized).
-    scales : number of pyramid levels (1 = no multiscale); each level bins by 2.
-    coarse_reg_length : regularisation length (fine-scale pixels) applied on the
-        coarse levels only, to stabilise them; defaults to
-        ``max(reg_length, 8 * element size)``. Tikhonov unless ``regularization``
-        is set. The finest level uses ``regularization``/``reg_length`` only.
-    interp_order : 1 (linear) or 3 (cubic spline, recommended).
-    density : integration points per pixel length.
-    brightness_correction : zero-mean / unit-std normalisation of both images over
-        the ROI (ZNSSD-like; robust to affine grey-level changes).
-    init_translation : rigid-translation initial guess by FFT cross-correlation.
-    verbose : print a per-iteration convergence table (see :class:`DICResult.history`).
-    callback : ``callback(info: dict)`` called after every Gauss-Newton iteration,
-        with the history entry (``scale``, ``iter``, ``residual_rms``, ...) plus
-        ``U``, the current displacements in full-resolution pixels. Return ``True``
-        to stop iterating at the current scale. :class:`ConvergenceMonitor` is a
+    Attributes
+    ----------
+    max_iter : int
+        Maximum number of Gauss-Newton iterations *per pyramid level*.
+    tol : float
+        Convergence threshold on ``|dU| / |U|``, the norm of the update over
+        the norm of the current DOF vector. A level also stops when the
+        largest update component falls below ``1e-5`` pixel (of that level).
+    regularization : {None, "tikhonov", "laplacian", "equilibrium_gap"}
+        Penalty added to the image term on the finest level (see
+        :mod:`br_dic.correlation.regularization`). ``"eg"`` is accepted as an
+        alias of ``"equilibrium_gap"``. ``None`` gives plain FE-DIC.
+    reg_length : float, optional
+        Regularisation length ``l0`` in full-resolution pixels: displacement
+        waves shorter than ``l0`` are damped, longer ones are left to the
+        images. Required when ``regularization`` is set.
+    nu : float
+        Poisson's ratio of the isotropic elastic model used by
+        ``"equilibrium_gap"``.
+    plane_stress : bool
+        2D only, ``"equilibrium_gap"`` only: plane-stress (``True``) or
+        plane-strain (``False``) elasticity.
+    scales : int
+        Number of pyramid levels; 1 disables the multiscale scheme. Level
+        ``s`` uses both images binned by ``2**s``; the solve goes from the
+        coarsest level to full resolution, each level starting from the
+        previous one's result.
+    coarse_reg_length : float, optional
+        Regularisation length (in full-resolution pixels) used on the coarse
+        levels only (``s > 0``), to stabilise them. Defaults to
+        ``max(reg_length, 8 * mean element edge length)``. The coarse levels
+        are always regularised: with ``regularization`` if set, else with
+        Tikhonov. The finest level uses ``regularization``/``reg_length`` only.
+    interp_order : int
+        Spline order of the grey-level interpolation: 1 (linear) or 3 (cubic
+        B-spline, recommended for sub-pixel accuracy). See :class:`Image`.
+    density : float
+        Integration points per pixel length along each element side: each
+        element is sampled on a sub-grid of ``ceil(diameter * density)`` points
+        per direction. 1 is about one point per pixel.
+    brightness_correction : bool
+        Normalise both images to zero mean and unit standard deviation over
+        the integration points (ZNSSD-like). Makes the result insensitive to
+        affine grey-level changes (brightness / contrast) between the images.
+    init_translation : bool
+        Without a warm start, initialise the displacement with the rigid
+        translation of the mesh bounding box found by FFT phase correlation
+        (:func:`fft_translation`). Ignored when a warm start is given.
+        Default ``True``; set ``False`` to start from zero displacement.
+    solver : {"auto", "pardiso", "splu", "cg"}
+        Linear solver for the (constant) system matrix, see
+        :class:`SparseSolver`.
+    device : {None, "auto", "cpu", "gpu"}
+        Where point-wise work runs; ``None`` uses :func:`get_backend`'s default.
+    verbose : bool
+        Print setup information and a per-iteration convergence table (the
+        columns are the :attr:`DICResult.history` entries).
+    callback : callable, optional
+        ``callback(info: dict)`` called after every Gauss-Newton iteration with
+        that iteration's history entry (``scale``, ``iter``, ``residual_rms``,
+        ...) plus ``"U"``, the current DOF vector in full-resolution pixels.
+        Returning ``True`` stops the current level (the next, finer level
+        still runs). If the callback also has a ``finalize()`` method, it is
+        called once after the last level. :class:`ConvergenceMonitor` is a
         ready-made live plot.
     """
 
@@ -66,7 +114,7 @@ class DICOptions:
     interp_order: int = 3
     density: float = 1.0
     brightness_correction: bool = True
-    init_translation: bool = False
+    init_translation: bool = True
     solver: str = "auto"
     device: str | None = None
     verbose: bool = True
@@ -75,9 +123,39 @@ class DICOptions:
 
 @dataclass
 class DICResult:
-    """Correlation result.
+    """Output of :meth:`DIC.run` / :func:`correlate`.
 
-    ``history`` holds one dict per Gauss-Newton iteration, all scales together:
+    Attributes
+    ----------
+    mesh : Mesh
+        The mesh the displacements are defined on (full-resolution pixels).
+    U : ndarray, shape (n_dofs,)
+        Nodal displacements in pixels, component-blocked
+        (``[u_x(all nodes), u_y(all nodes)[, u_z(all nodes)]]``); see
+        :attr:`displacement` for the ``(n_nodes, ndim)`` view.
+    converged : bool
+        Whether the *finest* level met the convergence criterion (rather than
+        hitting ``max_iter`` or being stopped by the callback).
+    iterations : int
+        Number of Gauss-Newton iterations of the *finest* level only;
+        ``len(history)`` is the total over all levels.
+    history : list of dict
+        One entry per iteration, all levels in order (see below).
+    coords : ndarray, shape (n_points, ndim)
+        Integration points of the finest level, in reference-image pixel
+        coordinates ``(x, y[, z])``. Points outside the reference image are
+        not included.
+    residual : ndarray, shape (n_points,)
+        Final grey-level residual ``f(x) - g(x + u(x))`` at ``coords``
+        (normalised grey levels if ``brightness_correction``).
+    weights : ndarray, shape (n_points,)
+        Integration weights (area / volume in pixels) of ``coords``.
+    image_shape : tuple of int
+        Shape of the reference image, used to rebuild residual maps.
+
+    Notes
+    -----
+    Keys of each ``history`` entry:
 
     * ``scale``, ``iter`` : pyramid level (0 = full resolution), iteration number;
     * ``residual_rms`` : weighted RMS of ``f - g(x + u)`` (normalised grey levels)
@@ -106,42 +184,157 @@ class DICResult:
 
     @property
     def displacement(self) -> np.ndarray:
-        """Nodal displacements, (n_nodes, ndim)."""
+        """Nodal displacements as an ``(n_nodes, ndim)`` array, in pixels, with
+        columns ``(u_x, u_y[, u_z])``. A view of :attr:`U`, not a copy."""
         return self.mesh.nodal(self.U)
 
     def residual_rms(self) -> float:
+        """Weighted RMS of the final residual, ``sqrt(sum w r^2 / sum w)``.
+
+        A global measure of the correlation quality: ideally close to the
+        image noise level (in normalised grey levels when
+        ``brightness_correction`` was on).
+        """
         w = self.weights
         return float(np.sqrt(np.sum(w * self.residual**2) / np.sum(w)))
 
     def residual_image(self) -> np.ndarray:
+        """Final residual as an image of shape :attr:`image_shape`.
+
+        Each pixel holds the mean residual of the integration points nearest
+        to it; pixels with no point (outside the mesh) are NaN. Useful to spot
+        where the correlation failed (cracks, out-of-plane motion, lighting
+        artefacts...). See :func:`br_dic.postprocessing.residual_image`.
+        """
         from ..postprocessing.fields import residual_image
 
         return residual_image(self.coords, self.residual, self.image_shape)
 
 
 def fft_translation(f: np.ndarray, g: np.ndarray, mesh: Mesh, upsample: int = 10) -> np.ndarray:
-    """Rigid translation (x, y[, z]) of the mesh bounding box, by phase correlation."""
-    from skimage.registration import phase_cross_correlation
+    """Estimate a rigid translation of the region covered by the mesh.
+
+    Both images are cropped to the mesh bounding box (clipped to the image)
+    and compared by FFT phase correlation (:func:`phase_translation`).
+
+    Parameters
+    ----------
+    f, g : ndarray
+        Reference and deformed images, same shape, ``[y, x]`` or ``[z, y, x]``.
+    mesh : Mesh
+        Defines the region of interest.
+    upsample : int
+        Sub-pixel precision factor: the result is resolved to ``1/upsample``
+        pixel.
+
+    Returns
+    -------
+    ndarray, shape (ndim,)
+        Translation ``(t_x, t_y[, t_z])`` in pixels, with the displacement
+        convention of the correlation: material at ``x`` in ``f`` is at
+        ``x + t`` in ``g``.
+    """
+    from .prealign import phase_translation
 
     lo = np.maximum(np.floor(mesh.nodes.min(0)).astype(int), 0)
     hi = np.minimum(np.ceil(mesh.nodes.max(0)).astype(int) + 1, np.array(f.shape[::-1]))
     sl = tuple(slice(a, b) for a, b in zip(lo[::-1], hi[::-1]))
-    shift, _, _ = phase_cross_correlation(f[sl], g[sl], upsample_factor=upsample)
-    return -np.asarray(shift)[::-1]
+    return phase_translation(f[sl], g[sl], upsample)
 
 
-class DIC:
-    """FE-DIC (2D) / FE-DVC (3D) solver.
+def initial_displacement(warm_start, mesh: Mesh) -> np.ndarray:
+    """Build the initial DOF vector ``U`` from any supported kind of guess.
 
     Parameters
     ----------
-    ref, deformed : arrays or :class:`Image` (2D or 3D, same shape).
-    mesh : :class:`Mesh` in the reference image's pixel coordinates.
-    options : :class:`DICOptions` (keyword arguments are accepted as overrides).
+    warm_start
+        One of:
+
+        * a :class:`DICResult` on the same mesh (same nodes), e.g. the
+          previous load step; its ``U`` is copied;
+        * a callable ``u(points)`` mapping ``(n, ndim)`` reference coordinates
+          to ``(n, ndim)`` displacements, evaluated at the mesh nodes; this
+          includes :class:`PreAlignment`, :class:`PreAligner`, or a function
+          that interpolates a result obtained on another mesh;
+        * a translation, shape ``(ndim,)``, applied to every node;
+        * nodal displacements, shape ``(n_nodes, ndim)``;
+        * a component-blocked DOF vector, shape ``(n_dofs,)``.
+
+        Array shapes are tested in the order listed, so if one shape fits two
+        interpretations (only possible for a one-node mesh) the translation
+        wins.
+    mesh : Mesh
+        The mesh the correlation will run on.
+
+    Returns
+    -------
+    ndarray, shape (n_dofs,)
+        A new float array (never a view of the input).
+
+    Raises
+    ------
+    ValueError
+        If a :class:`DICResult` is on a different mesh, if a callable returns
+        the wrong shape, or if an array matches none of the shapes above.
+    """
+    if isinstance(warm_start, DICResult):
+        if warm_start.mesh.n_nodes != mesh.n_nodes or not np.allclose(warm_start.mesh.nodes, mesh.nodes):
+            raise ValueError("warm_start result is on another mesh: pass result.U on this mesh, "
+                             "or a function u(points)")
+        return np.asarray(warm_start.U, float).copy()
+    if callable(warm_start):
+        u = np.asarray(warm_start(mesh.nodes), float)
+        if u.shape != (mesh.n_nodes, mesh.ndim):
+            raise ValueError(f"warm_start(points) returned {u.shape}, expected {(mesh.n_nodes, mesh.ndim)}")
+        return mesh.dof_vector(u)
+    a = np.asarray(warm_start, float)
+    if a.shape == (mesh.ndim,):
+        return mesh.dof_vector(np.broadcast_to(a, (mesh.n_nodes, mesh.ndim)))
+    if a.shape == (mesh.n_nodes, mesh.ndim):
+        return mesh.dof_vector(a)
+    if a.shape == (mesh.n_dofs,):
+        return a.copy()
+    raise ValueError(f"warm_start of shape {a.shape} matches neither a translation ({mesh.ndim},), "
+                     f"nodal displacements {(mesh.n_nodes, mesh.ndim)} nor a DOF vector ({mesh.n_dofs},)")
+
+
+class DIC:
+    """Global finite-element DIC (2D) / DVC (3D) solver.
+
+    Finds the nodal displacements ``U`` such that the deformed image, read at
+    the displaced points, matches the reference image:
+    ``f(x) ≈ g(x + u(x))`` with ``u(x) = sum_a N_a(x) U_a`` over the mesh
+    shape functions. Use :meth:`run` to solve; :func:`correlate` does both
+    steps in one call.
+
+    Parameters
+    ----------
+    ref, deformed : ndarray or Image
+        Reference image ``f`` and deformed image ``g``, 2D ``[y, x]`` or 3D
+        ``[z, y, x]``, same shape. Converted to float32 NumPy arrays (the
+        :class:`Image` interpolation order is not kept: ``interp_order`` is
+        used instead).
+    mesh : Mesh
+        Mesh in the reference image's pixel coordinates ``(x, y[, z])``, with
+        the same dimension as the images.
+    options : DICOptions, optional
+        Solver settings; defaults to ``DICOptions()``. Copied, so the object
+        passed in is never modified.
+    **kw
+        Individual :class:`DICOptions` fields, overriding ``options`` (in the
+        copy, stored as ``self.opts``).
+
+    Raises
+    ------
+    ValueError
+        If the images differ in shape, do not match the mesh dimension, or if
+        ``regularization`` is set without ``reg_length``.
+    TypeError
+        If a keyword is not a :class:`DICOptions` field.
     """
 
     def __init__(self, ref, deformed, mesh: Mesh, options: DICOptions | None = None, **kw):
-        self.opts = options or DICOptions()
+        self.opts = replace(options) if options is not None else DICOptions()  # copy: never edit the caller's
         for k, v in kw.items():
             if not hasattr(self.opts, k):
                 raise TypeError(f"unknown option {k!r}")
@@ -155,18 +348,54 @@ class DIC:
             raise ValueError(f"{self.f.ndim}D images with a {mesh.ndim}D mesh")
         if self.opts.regularization and not self.opts.reg_length:
             raise ValueError("reg_length is required with regularization")
+        if int(self.opts.scales) < 1:
+            raise ValueError(f"scales must be >= 1 (1 = no multiscale), got {self.opts.scales}")
         self.mesh = mesh
 
     def _log(self, msg):
+        """Print ``msg`` (flushed immediately) if ``verbose`` is on."""
         if self.opts.verbose:
             print(msg, flush=True)
 
     # ------------------------------------------------------------------ driver
-    def run(self, U0: np.ndarray | None = None) -> DICResult:
+    def run(self, U0: np.ndarray | None = None, warm_start=None) -> DICResult:
+        """Run the correlation over all pyramid levels and return the result.
+
+        For each level ``s`` from ``scales - 1`` down to 0, both images are
+        binned by ``2**s``, the mesh is mapped to the binned pixel grid, and
+        :meth:`_solve_scale` iterates from the current displacement (scaled
+        to that level). The finest level gives the returned result.
+
+        Parameters
+        ----------
+        U0 : ndarray, optional
+            Initial DOF vector (older spelling of ``warm_start``; any shape
+            accepted by :func:`initial_displacement` works).
+        warm_start : optional
+            Initial guess, see :func:`initial_displacement`. Without one, the
+            guess is the FFT translation (``init_translation``, the default),
+            or zero if ``init_translation=False``.
+
+        Returns
+        -------
+        DICResult
+
+        Raises
+        ------
+        ValueError
+            If both ``U0`` and ``warm_start`` are given.
+        """
         o = self.opts
         mesh = self.mesh
+        if U0 is not None and warm_start is not None:
+            raise ValueError("give U0 or warm_start, not both")
         if U0 is not None:
-            U = np.asarray(U0, float).copy()
+            warm_start = np.asarray(U0, float)
+        if warm_start is not None:
+            U = initial_displacement(warm_start, mesh)
+            u = mesh.nodal(U)
+            self._log(f"warm start: mean displacement {np.round(u.mean(0), 3)} px"
+                      + (" (init_translation ignored)" if o.init_translation else ""))
         else:
             U = np.zeros(mesh.n_dofs)
             if o.init_translation:
@@ -190,6 +419,9 @@ class DIC:
             )
             U = Us * fac
             history += hist
+        finalize = getattr(o.callback, "finalize", None)
+        if callable(finalize):
+            finalize()
         return DICResult(
             mesh=mesh,
             U=U,
@@ -204,6 +436,50 @@ class DIC:
 
     # -------------------------------------------------------------- one scale
     def _solve_scale(self, f, g, mesh: Mesh, U, reg_kind, l0, scale=0, fac=1):
+        """Modified Gauss-Newton iterations on one pyramid level.
+
+        Setup (once): integration points inside ``f``; reference grey levels
+        and gradients there (normalised if ``brightness_correction``); the
+        constant Gauss-Newton matrix ``H = Phi^T diag(w grad f grad f^T) Phi``
+        (built from the gradient of ``f``, not of the warped ``g``, so it never
+        changes); the regulariser ``L`` with its plane-wave weight ``a``; and
+        one factorisation of ``H + a L``.
+
+        Each iteration: residual ``r = f(x) - g(x + u(x))``, right-hand side
+        ``b = Phi^T (w r grad f) - a L U``, update ``dU = (H + a L)^-1 b``.
+        Stops when ``|dU| / |U| < tol``, ``max |dU| < 1e-5`` px, the callback
+        returns ``True``, or after ``max_iter`` iterations.
+
+        Parameters
+        ----------
+        f, g : ndarray
+            Reference and deformed images of this level.
+        mesh : Mesh
+            The mesh in this level's pixel coordinates.
+        U : ndarray
+            Initial DOF vector in this level's pixels.
+        reg_kind : str or None
+            Regularisation kind for this level.
+        l0 : float or None
+            Regularisation length in this level's pixels.
+        scale : int
+            Level index, recorded in the history.
+        fac : int
+            Binning factor ``2**scale``, used to report ``dU_max`` and the
+            callback's ``U`` in full-resolution pixels.
+
+        Returns
+        -------
+        U : ndarray
+            Final DOF vector in this level's pixels.
+        history : list of dict
+            One entry per iteration (see :class:`DICResult`).
+        converged : bool
+            Whether the ``tol`` / ``1e-5`` px criterion was met.
+        extra : dict
+            ``coords``, ``residual`` and ``weights`` of the integration points
+            after the last update.
+        """
         o, bk = self.opts, self.backend
         xp = bk.xp
         t0 = time.perf_counter()
@@ -259,7 +535,10 @@ class DIC:
         extent_d = bk.asarray(G.extent, np.float64)
 
         def residual(U):
-            """Residual at the integration points and number of points outside g."""
+            """Residual ``f(x) - g(x + u(x))`` at the integration points (on the
+            device), and the number of displaced points outside ``g`` (those
+            are still evaluated, with extrapolated boundary values: mirrored
+            for splines, clamped for the Numba linear kernel)."""
             x = coords_d + phi_d @ bk.asarray(U.reshape(d, -1).T)  # (np, d)
             n_out = int((~xp.all((x >= 0) & (x <= extent_d), axis=1)).sum())
             gp = G.interp(x).astype(xp.float64)
@@ -331,6 +610,31 @@ class DIC:
         return U, history, converged, {"coords": integ.coords, "residual": r, "weights": w}
 
 
-def correlate(ref, deformed, mesh: Mesh, U0=None, **options) -> DICResult:
-    """One-call FE-DIC / DVC: ``correlate(f, g, mesh, scales=3, regularization=...)``."""
-    return DIC(ref, deformed, mesh, DICOptions(**options)).run(U0)
+def correlate(ref, deformed, mesh: Mesh, U0=None, warm_start=None, **options) -> DICResult:
+    """Correlate two images on a mesh in one call.
+
+    Equivalent to ``DIC(ref, deformed, mesh, DICOptions(**options)).run(U0, warm_start)``.
+
+    >>> res = correlate(f, g, mesh, scales=3, regularization="tikhonov", reg_length=40)
+
+    Parameters
+    ----------
+    ref, deformed : ndarray or Image
+        Reference and deformed images (2D or 3D, same shape).
+    mesh : Mesh
+        Mesh in the reference image's pixel coordinates.
+    U0 : ndarray, optional
+        Initial DOF vector (older spelling of ``warm_start``).
+    warm_start : optional
+        Initial guess: a :class:`PreAligner` / :class:`PreAlignment`, a
+        translation, nodal displacements, a previous :class:`DICResult` on the
+        same mesh, or a function ``u(points)`` (see
+        :func:`initial_displacement`).
+    **options
+        Any :class:`DICOptions` field.
+
+    Returns
+    -------
+    DICResult
+    """
+    return DIC(ref, deformed, mesh, DICOptions(**options)).run(U0, warm_start=warm_start)

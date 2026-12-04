@@ -5,11 +5,12 @@ from .fields import (
     displacement_gradient,
     equivalent_strain,
     principal_strains,
+    remove_rigid_body,
     residual_image,
     strain,
 )
 from .io import load_result, save_result
-from .plotting import plot_convergence, plot_field, plot_residual
+from .plotting import plot_convergence, plot_field, plot_mesh_slices, plot_residual
 from .vtk_export import (
     export_series,
     image_to_pyvista,
@@ -28,8 +29,10 @@ __all__ = [
     "load_result",
     "plot_convergence",
     "plot_field",
+    "plot_mesh_slices",
     "plot_residual",
     "principal_strains",
+    "remove_rigid_body",
     "residual_image",
     "result_to_pyvista",
     "save_result",

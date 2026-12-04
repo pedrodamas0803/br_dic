@@ -12,6 +12,8 @@ from ..meshing.mesh import Mesh
 
 
 def save_mesh(group: h5py.Group, mesh: Mesh) -> None:
+    """Write a mesh into an open HDF5 group: dataset ``nodes`` and one
+    dataset per element type in subgroup ``cells``."""
     group.create_dataset("nodes", data=mesh.nodes)
     cells = group.create_group("cells")
     for name, conn in mesh.cells.items():
@@ -19,15 +21,47 @@ def save_mesh(group: h5py.Group, mesh: Mesh) -> None:
 
 
 def load_mesh(group: h5py.Group) -> Mesh:
+    """Read a mesh written by :func:`save_mesh` from an open HDF5 group."""
     return Mesh(group["nodes"][()], {k: v[()] for k, v in group["cells"].items()})
 
 
 def save_result(path: str | Path, result=None, *, mesh: Mesh | None = None, U=None,
                 attrs: dict | None = None, compression: str | None = "gzip") -> Path:
-    """Save a :class:`DICResult` (or ``mesh`` + ``U``) to HDF5.
+    """Save a :class:`DICResult` (or a bare ``mesh`` + ``U``) to an HDF5 file.
 
-    Layout: ``/mesh/{nodes, cells/<type>}``, ``/U``, ``/history/<key>``,
-    ``/residual/{coords, values, weights}`` and free-form root attributes.
+    File layout:
+
+    * ``/mesh/nodes``, ``/mesh/cells/<type>``: the mesh;
+    * ``/U``: the DOF vector;
+    * ``/history/<key>``: one array per history key, one value per iteration
+      (keys taken from the first entry);
+    * ``/residual/{coords, values, weights}``: final residual at the
+      integration points;
+    * root attributes: ``converged``, ``iterations``, ``image_shape``, plus
+      ``attrs``.
+
+    Parameters
+    ----------
+    path : str or Path
+        Output file, overwritten if it exists.
+    result : DICResult, optional
+        The result to save. Without it, only the mesh and ``U`` are written.
+    mesh : Mesh, optional
+        Overrides ``result.mesh`` (required without ``result``).
+    U : ndarray, optional
+        Overrides ``result.U`` (required without ``result``).
+    attrs : dict, optional
+        Extra metadata stored as root attributes (e.g. load step, pixel
+        size). Python ``int``/``float``/``str``, NumPy scalars and NumPy
+        arrays are stored as-is; anything else (lists, dicts, ``None``...,
+        possibly containing NumPy values) is stored as a JSON string.
+    compression : str or None
+        h5py filter for the residual datasets.
+
+    Returns
+    -------
+    Path
+        ``path``.
     """
     path = Path(path)
     mesh = mesh or result.mesh
@@ -50,12 +84,32 @@ def save_result(path: str | Path, result=None, *, mesh: Mesh | None = None, U=No
                 r.create_dataset("values", data=result.residual, compression=compression)
                 r.create_dataset("weights", data=result.weights, compression=compression)
         for k, v in (attrs or {}).items():
-            f.attrs[k] = v if isinstance(v, (int, float, str, np.ndarray)) else json.dumps(v)
+            if isinstance(v, (int, float, str, np.ndarray, np.generic)):
+                f.attrs[k] = v
+            else:
+                f.attrs[k] = json.dumps(v, default=_json_default)
     return path
 
 
+def _json_default(o):
+    """JSON fallback for NumPy values nested in ``attrs`` (scalars, arrays)."""
+    if isinstance(o, (np.generic, np.ndarray)):
+        return o.tolist()
+    raise TypeError(f"attribute value of type {type(o).__name__} is not JSON serialisable")
+
+
 def load_result(path: str | Path) -> dict:
-    """Load what :func:`save_result` wrote, as a dict (``mesh``, ``U``, ``history``...)."""
+    """Load a file written by :func:`save_result`.
+
+    Returns
+    -------
+    dict
+        ``"mesh"`` (:class:`Mesh`), ``"U"`` (ndarray), ``"attrs"`` (dict of
+        root attributes; JSON strings are not decoded) and, when present,
+        ``"history"`` (``{key: array over iterations}``, usable with
+        :func:`plot_convergence`) and ``"residual"``
+        (``{"coords", "values", "weights"}``).
+    """
     out: dict = {}
     with h5py.File(path, "r") as f:
         out["mesh"] = load_mesh(f["mesh"])

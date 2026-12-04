@@ -27,7 +27,20 @@ PARDISO_AVAILABLE = importlib.util.find_spec("pypardiso") is not None
 
 @cache
 def gpu_available() -> bool:
-    """True when CuPy is installed *and* a CUDA device is usable."""
+    """Check whether GPU computation is possible on this machine.
+
+    Returns
+    -------
+    bool
+        ``True`` only if CuPy is importable *and* the CUDA runtime reports at
+        least one device. Any failure (CuPy missing, no driver, no device,
+        broken install) gives ``False`` instead of raising.
+
+    Notes
+    -----
+    The answer is cached for the lifetime of the process, so plugging in a
+    device or installing CuPy afterwards requires a restart.
+    """
     if importlib.util.find_spec("cupy") is None:
         return False
     try:
@@ -39,7 +52,36 @@ def gpu_available() -> bool:
 
 
 class Backend:
-    """Bundle of array module, ndimage module and sparse module for one device."""
+    """The array, ndimage and sparse modules to use for one compute device.
+
+    Code that must run on both CPU and GPU is written against the attributes
+    of a backend (``bk.xp.sum(...)``, ``bk.ndi.map_coordinates(...)``) instead
+    of importing NumPy/SciPy directly.
+
+    Parameters
+    ----------
+    device : {"auto", "cpu", "gpu"}
+        Case-insensitive. ``"auto"`` selects ``"gpu"`` when
+        :func:`gpu_available` is true, else ``"cpu"``.
+
+    Attributes
+    ----------
+    device : str
+        The resolved device, ``"cpu"`` or ``"gpu"`` (never ``"auto"``).
+    xp : module
+        :mod:`numpy` or :mod:`cupy`.
+    ndi : module
+        :mod:`scipy.ndimage` or :mod:`cupyx.scipy.ndimage`.
+    sparse : module
+        :mod:`scipy.sparse` or :mod:`cupyx.scipy.sparse`.
+
+    Raises
+    ------
+    ValueError
+        If ``device`` is not one of the accepted names.
+    RuntimeError
+        If ``"gpu"`` is requested explicitly but CuPy/CUDA is unusable.
+    """
 
     def __init__(self, device: str = "auto"):
         device = device.lower()
@@ -65,13 +107,30 @@ class Backend:
 
     @property
     def is_gpu(self) -> bool:
+        """``True`` if this backend computes on the GPU (CuPy)."""
         return self.device == "gpu"
 
     def asarray(self, a, dtype=None):
+        """Convert ``a`` to an array on this device (``xp.asarray``).
+
+        On the GPU this copies host data to device memory; on the CPU it
+        avoids a copy when ``a`` is already a NumPy array of the right dtype.
+        """
         return self.xp.asarray(a, dtype=dtype)
 
     def sparse_matrix(self, m):
-        """Move a SciPy sparse matrix to this device, as CSR."""
+        """Convert a sparse matrix to CSR format on this device.
+
+        Parameters
+        ----------
+        m : scipy.sparse matrix or array-like
+            Any input accepted by :class:`scipy.sparse.csr_matrix`.
+
+        Returns
+        -------
+        scipy.sparse.csr_matrix or cupyx.scipy.sparse.csr_matrix
+            A SciPy CSR matrix on the CPU, or a copy in GPU memory.
+        """
         m = scipy.sparse.csr_matrix(m)
         if self.is_gpu:
             return self.sparse.csr_matrix(m)
@@ -83,19 +142,47 @@ class Backend:
 
 @cache
 def get_backend(device: str | None = None) -> Backend:
-    """Return a cached :class:`Backend` (``device`` defaults to ``$BRDIC_DEVICE`` or auto)."""
+    """Return the shared :class:`Backend` for a device.
+
+    Parameters
+    ----------
+    device : {"auto", "cpu", "gpu"}, optional
+        If ``None`` (or empty), the ``BRDIC_DEVICE`` environment variable is
+        used, falling back to ``"auto"``.
+
+    Returns
+    -------
+    Backend
+        One instance per distinct ``device`` argument, reused on later calls.
+
+    Notes
+    -----
+    Because the result is cached, ``BRDIC_DEVICE`` is read only the first
+    time ``get_backend()`` is called without a device; changing it later in
+    the same process has no effect.
+    """
     return Backend(device or os.environ.get("BRDIC_DEVICE", "auto"))
 
 
 def to_numpy(a) -> np.ndarray:
-    """Bring a NumPy/CuPy array (or anything array-like) to host memory."""
+    """Return ``a`` as a NumPy array in host (CPU) memory.
+
+    CuPy arrays (anything with a ``.get()`` method) are copied from the GPU;
+    NumPy arrays are returned as-is (no copy); other array-likes go through
+    :func:`numpy.asarray`.
+    """
     if hasattr(a, "get"):
         return a.get()
     return np.asarray(a)
 
 
 def array_module(a):
-    """``cupy`` if *a* is a CuPy array, else ``numpy``."""
+    """Return the array module that owns ``a``: :mod:`cupy` for a CuPy array,
+    :mod:`numpy` for anything else.
+
+    Lets a function process its input with the same library it came from
+    (``xp = array_module(a); xp.mean(a)``) without knowing the device.
+    """
     if type(a).__module__.startswith("cupy"):
         import cupy
 
@@ -104,7 +191,16 @@ def array_module(a):
 
 
 def info() -> dict:
-    """Report which accelerations are usable on this machine."""
+    """Report which hardware accelerations are usable on this machine.
+
+    Returns
+    -------
+    dict
+        Human-readable labels mapped to: GPU availability, whether Numba
+        (parallel CPU interpolation) and pypardiso (MKL sparse solver) are
+        installed, the default device :func:`get_backend` resolves to, and the
+        number of CPU threads.
+    """
     d = {
         "gpu (cupy + CUDA)": gpu_available(),
         "numba (parallel CPU kernels)": NUMBA_AVAILABLE,
@@ -116,5 +212,6 @@ def info() -> dict:
 
 
 def main() -> None:  # console script: br-dic-info
+    """Entry point of the ``br-dic-info`` command: print :func:`info` as a table."""
     for k, v in info().items():
         print(f"{k:32s} {v}")

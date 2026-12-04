@@ -18,7 +18,12 @@ from ..backend import PARDISO_AVAILABLE
 
 @cache
 def _pardiso_usable() -> bool:
-    """pypardiso is installed *and* finds the MKL runtime (it raises on import otherwise)."""
+    """Check that pypardiso is installed *and* can load the MKL runtime.
+
+    pypardiso raises on import when MKL is missing; in that case a warning is
+    emitted (once, the result is cached) and ``False`` is returned so callers
+    fall back to SuperLU.
+    """
     if not PARDISO_AVAILABLE:
         return False
     try:
@@ -30,11 +35,31 @@ def _pardiso_usable() -> bool:
 
 
 class SparseSolver:
-    """Factorise once, solve many times.
+    """Linear solver for ``A x = b`` with a fixed sparse ``A`` and many ``b``.
 
-    ``method``: ``auto`` (PARDISO if installed, else SuperLU), ``pardiso``
-    (Intel MKL, multi-threaded), ``splu`` (SciPy SuperLU) or ``cg``
-    (Jacobi-preconditioned conjugate gradient, for very large 3D systems).
+    The expensive part (factorisation, or preconditioner setup for ``cg``) is
+    done once in the constructor; :meth:`solve` is then cheap.
+
+    Parameters
+    ----------
+    A : sparse matrix, shape (n, n)
+        System matrix; converted to CSR. Must be symmetric positive definite
+        for ``cg``.
+    method : {"auto", "pardiso", "splu", "cg"}
+        ``"auto"``: PARDISO if usable, else SuperLU. ``"pardiso"``: Intel MKL
+        direct solver, multi-threaded. ``"splu"``: SciPy SuperLU direct
+        solver. ``"cg"``: Jacobi-preconditioned conjugate gradient, iterative,
+        uses little memory (for very large 3D systems).
+
+    Attributes
+    ----------
+    method : str
+        The method actually used (``"auto"`` resolved).
+
+    Raises
+    ------
+    ValueError
+        If ``method`` is unknown.
     """
 
     def __init__(self, A, method: str = "auto"):
@@ -57,7 +82,25 @@ class SparseSolver:
             raise ValueError(f"unknown solver {method!r}")
 
     def solve(self, b: np.ndarray) -> np.ndarray:
-        b = np.asarray(b, dtype=np.float64)
+        """Solve ``A x = b``.
+
+        Parameters
+        ----------
+        b : ndarray, shape (n,)
+            Right-hand side (converted to float64).
+
+        Returns
+        -------
+        ndarray, shape (n,)
+            The solution ``x``.
+
+        Raises
+        ------
+        RuntimeError
+            With ``cg``, if the iteration hits its limit (``10 n`` iterations)
+            before reaching a relative residual of ``1e-10``.
+        """
+        b =np.asarray(b, dtype=np.float64)
         if self.method == "pardiso":
             return np.asarray(self._ps.solve(self.A, b)).ravel()
         if self.method == "splu":

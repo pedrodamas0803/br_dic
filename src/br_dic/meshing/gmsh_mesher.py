@@ -20,7 +20,24 @@ from .mesh import Mesh
 
 @contextmanager
 def gmsh_session(verbose: bool = False, threads: int = 0):
-    """Initialise gmsh if needed, finalise on exit if we initialised it."""
+    """Context manager giving an initialised gmsh API.
+
+    Initialises gmsh if it is not already, and finalises it on exit only in
+    that case, so sessions can be nested and a session opened by the caller
+    is left alone.
+
+    Parameters
+    ----------
+    verbose : bool
+        Print gmsh's messages to the terminal.
+    threads : int
+        Threads gmsh may use; 0 means all cores.
+
+    Yields
+    ------
+    module
+        The :mod:`gmsh` module.
+    """
     owner = not gmsh.isInitialized()
     if owner:
         gmsh.initialize(interruptible=False)
@@ -34,7 +51,18 @@ def gmsh_session(verbose: bool = False, threads: int = 0):
 
 
 def mesh_from_gmsh_model(dim: int) -> Mesh:
-    """Extract the current gmsh model's ``dim``-dimensional elements as a :class:`Mesh`."""
+    """Convert the current gmsh model's mesh to a :class:`Mesh`.
+
+    Only elements of dimension ``dim`` are kept (e.g. triangles/quads for
+    ``dim=2``, dropping boundary lines); node coordinates are truncated to
+    ``dim`` components; gmsh node tags are renumbered from 0 and unused nodes
+    removed.
+
+    Raises
+    ------
+    ValueError
+        If the model contains higher-order or otherwise unsupported elements.
+    """
     tags, coords, _ = gmsh.model.mesh.getNodes()
     coords = coords.reshape(-1, 3)[:, :dim]
     index = -np.ones(int(tags.max()) + 1, np.int64)
@@ -50,6 +78,14 @@ def mesh_from_gmsh_model(dim: int) -> Mesh:
 
 
 def read_msh(path: str | Path, ndim: int | None = None) -> Mesh:
+    """Read a gmsh ``.msh`` file as a :class:`Mesh`.
+
+    Parameters
+    ----------
+    path : str or Path
+    ndim : int, optional
+        Dimension of the elements to keep; default the model's dimension.
+    """
     with gmsh_session():
         gmsh.open(str(path))
         dim = ndim or gmsh.model.getDimension()
@@ -57,6 +93,12 @@ def read_msh(path: str | Path, ndim: int | None = None) -> Mesh:
 
 
 def _finish(dim, save, gui, optimize=True):
+    """Generate the mesh of the current gmsh model and return it as a :class:`Mesh`.
+
+    In 3D the tetrahedra are then optimised with Netgen (if ``optimize``).
+    ``save``: path to also write the gmsh mesh to. ``gui``: open the gmsh
+    window (blocks until it is closed).
+    """
     gmsh.model.mesh.generate(dim)
     if optimize and dim == 3:
         gmsh.model.mesh.optimize("Netgen")
@@ -78,7 +120,31 @@ def mesh_polygons_2d(
     gui: bool = False,
     verbose: bool = False,
 ) -> Mesh:
-    """Mesh polygonal regions ``[(outer, [holes...]), ...]`` (as from :func:`nest_polygons`)."""
+    """Mesh 2D polygonal regions (with holes) with gmsh.
+
+    Parameters
+    ----------
+    regions : list of (ndarray, list of ndarray)
+        ``[(outer, [holes...]), ...]``, polygons ``(n, 2)`` in ``(x, y)``
+        pixels, as returned by :func:`nest_polygons`. Each region becomes one
+        plane surface; regions are meshed independently (no shared nodes).
+    element_size : float
+        Target (and maximum) element edge length in pixels.
+    quads : bool
+        Produce quad4 elements (triangles recombined by gmsh) instead of tri3.
+        A few triangles may remain where recombination fails.
+    save : str or Path, optional
+        Also write the gmsh mesh to this file (e.g. ``.msh``).
+    gui : bool
+        Open the gmsh window to inspect the result (blocks until closed).
+    verbose : bool
+        Print gmsh's messages.
+
+    Returns
+    -------
+    Mesh
+        2D mesh whose boundary follows the polygon vertices.
+    """
     with gmsh_session(verbose):
         gmsh.model.add("image2d")
         geo = gmsh.model.geo
@@ -109,11 +175,37 @@ def mesh_image_2d(
     quads: bool = False,
     **kw,
 ) -> Mesh:
-    """Image/mask -> marching squares -> gmsh 2D mesh.
+    """Mesh the material region of a 2D image: marching squares, then gmsh.
 
-    ``image`` is a boolean mask (e.g. from :func:`segment`) or a grey image
-    contoured at ``level`` (Otsu if None). ``tolerance`` defaults to
-    ``element_size / 8`` for polygon simplification.
+    The outlines found by :func:`contours_2d` are grouped into regions with
+    holes (:func:`nest_polygons`) and meshed by :func:`mesh_polygons_2d`.
+
+    Parameters
+    ----------
+    image : array or Image
+        Boolean mask (e.g. from :func:`segment`) or grey image.
+    element_size : float
+        Target element edge length in pixels.
+    level : float, optional
+        Contour level for a grey image; default Otsu's threshold.
+    sigma : float
+        Gaussian blur (pixels) before contouring, to smooth the outline.
+    tolerance : float, optional
+        Polygon simplification tolerance in pixels; default
+        ``element_size / 8``.
+    quads : bool
+        quad4 instead of tri3 elements.
+    **kw
+        Passed to :func:`mesh_polygons_2d` (``save``, ``gui``, ``verbose``).
+
+    Returns
+    -------
+    Mesh
+
+    Raises
+    ------
+    ValueError
+        If no contour is found.
     """
     tol = element_size / 8 if tolerance is None else tolerance
     polys = contours_2d(image, level=level, sigma=sigma, tolerance=tol)
@@ -126,7 +218,8 @@ def mesh_image_2d(
 
 
 def _shells(surfaces):
-    """Group gmsh surfaces into closed shells (connected through shared curves)."""
+    """Group gmsh surface tags into shells: sets of surfaces connected through
+    shared boundary curves (union-find). Returns a list of tag lists."""
     parent = {s: s for s in surfaces}
 
     def find(s):
@@ -150,8 +243,94 @@ def _shells(surfaces):
 
 
 def _bbox(surfs):
-    b = np.array([gmsh.model.getBoundingBox(2, s) for s in surfs])
+    """Joint bounding box ``[xmin, ymin, zmin, xmax, ymax, zmax]`` of gmsh surfaces."""
+    b =np.array([gmsh.model.getBoundingBox(2, s) for s in surfs])
     return np.concatenate([b[:, :3].min(0), b[:, 3:].max(0)])
+
+
+def drop_duplicate_faces(faces: np.ndarray) -> np.ndarray:
+    """Remove triangles that appear more than once (same vertices, any order).
+
+    gmsh's HXT rejects a shell with coincident triangles ("Found two duplicated
+    facets"). Decimation can leave them in two ways: a fold, where two layers of
+    the surface collapse onto each other (each edge then also has a neighbour on
+    both sides, and all copies must go for the surface to stay closed), or a
+    spurious copy of a real face (one copy must stay). Each group of copies keeps
+    one copy if its edges have at most one other face, none otherwise.
+
+    Parameters
+    ----------
+    faces : ndarray, shape (m, 3)
+        Triangle vertex indices.
+
+    Returns
+    -------
+    ndarray, shape (k, 3)
+        The faces kept, in their original order and orientation (the input
+        itself if there is no duplicate).
+    """
+    faces = np.asarray(faces, np.int64)
+    if len(faces) == 0:
+        return faces
+    key = np.sort(faces, axis=1)
+    _, first, inv, counts = np.unique(key, axis=0, return_index=True, return_inverse=True,
+                                      return_counts=True)
+    inv = inv.ravel()
+    if counts.max() == 1:
+        return faces
+    edges = np.sort(key[:, [[0, 1], [1, 2], [0, 2]]], axis=2).reshape(-1, 2)  # 3 per face
+    _, e_inv, e_counts = np.unique(edges, axis=0, return_inverse=True, return_counts=True)
+    per_face = e_counts[e_inv.ravel()].reshape(-1, 3)  # faces on each edge of each face
+    keep = counts[inv] == 1
+    for g in np.flatnonzero(counts > 1):
+        f = first[g]
+        others = per_face[f] - counts[g]  # faces on the edges besides this group
+        keep[f] = others.max() <= 1
+    return faces[keep]
+
+
+def surface_self_intersections(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """Pairs of triangles ``(m, 2)`` that intersect without sharing a vertex.
+
+    gmsh's HXT fails on such a surface ("A segment and a facet intersect") and
+    can even crash the process. ~1 s for 20k triangles.
+
+    Parameters
+    ----------
+    verts : ndarray, shape (n, 3)
+    faces : ndarray, shape (m, 3)
+
+    Returns
+    -------
+    ndarray of int64, shape (k, 2)
+        Unique face-index pairs ``(i, j)`` with ``i < j``; empty if the
+        surface does not intersect itself. Neighbouring triangles (sharing a
+        vertex) are not reported.
+    """
+    import pyvista as pv
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    from vtkmodules.vtkCommonTransforms import vtkTransform
+    from vtkmodules.vtkFiltersModeling import vtkCollisionDetectionFilter
+
+    faces = np.asarray(faces, np.int64)
+    s = pv.PolyData(np.asarray(verts, float), np.hstack([np.full((len(faces), 1), 3), faces]))
+    c = vtkCollisionDetectionFilter()
+    c.SetInputData(0, s)
+    c.SetInputData(1, s)
+    c.SetTransform(0, vtkTransform())
+    c.SetTransform(1, vtkTransform())
+    c.SetCollisionModeToAllContacts()
+    c.SetBoxTolerance(0.0)
+    c.SetCellTolerance(0.0)
+    c.SetNumberOfCellsPerNode(2)
+    c.Update()
+    a = vtk_to_numpy(c.GetContactCells(0)).astype(np.int64)
+    b = vtk_to_numpy(c.GetContactCells(1)).astype(np.int64)
+    if len(a) == 0:
+        return np.empty((0, 2), np.int64)
+    fa, fb = faces[a], faces[b]
+    share = (fa[:, :, None] == fb[:, None, :]).any(axis=(1, 2))
+    return np.unique(np.sort(np.c_[a, b][~share], axis=1), axis=0)
 
 
 def clean_surface(verts: np.ndarray, faces: np.ndarray, element_size: float,
@@ -161,6 +340,25 @@ def clean_surface(verts: np.ndarray, faces: np.ndarray, element_size: float,
     Merges near-duplicate points, Taubin-smooths the voxel staircase, decimates
     to triangles with edges of about ``element_size`` (topology preserved) and
     removes degenerate faces, which otherwise stall gmsh.
+
+    Parameters
+    ----------
+    verts : ndarray, shape (n, 3)
+    faces : ndarray, shape (m, 3)
+    element_size : float
+        Target triangle edge length. Decimation removes at most 95 % of the
+        triangles, keeps at least ~200, and is skipped if it would remove
+        less than 5 %.
+    smooth_iter : int
+        Taubin smoothing iterations (0 disables smoothing).
+
+    Returns
+    -------
+    verts : ndarray, shape (n', 3)
+    faces : ndarray, shape (m', 3)
+        The cleaned triangle surface. Duplicate faces are also removed
+        (:func:`drop_duplicate_faces`); self-intersections are not checked
+        here (see :func:`surface_self_intersections`).
     """
     import pyvista as pv
 
@@ -180,12 +378,25 @@ def clean_surface(verts: np.ndarray, faces: np.ndarray, element_size: float,
     F = surf.regular_faces
     P = surf.points
     area = 0.5 * np.linalg.norm(np.cross(P[F[:, 1]] - P[F[:, 0]], P[F[:, 2]] - P[F[:, 0]]), axis=1)
-    F = F[area > 1e-6 * edge**2]
-    return np.asarray(P, float), F.astype(np.int64)
+    F = drop_duplicate_faces(F[area > 1e-6 * edge**2])
+    return np.asarray(P, float), F
 
 
 def _nest_boxes(boxes: list[np.ndarray]) -> dict[int, list[int]]:
-    """``{outer shell: [cavity shells]}`` from bounding-box containment parity."""
+    """Decide which closed shells are outer boundaries and which are cavities.
+
+    Shell ``i`` is taken to be inside shell ``j`` when its bounding box
+    ``[xmin, ymin, zmin, xmax, ymax, zmax]`` fits in ``j``'s. As in
+    :func:`nest_polygons`, an even nesting depth means an outer boundary and
+    an odd depth a cavity of its enclosing outer shell. This is a box test,
+    so a shell whose box fits in another's without being inside it (e.g. two
+    interlocking parts) is misclassified.
+
+    Returns
+    -------
+    dict
+        ``{outer shell index: [cavity shell indices]}``.
+    """
     order = np.argsort([-np.prod(b[3:] - b[:3]) for b in boxes])
     depth: dict[int, int] = {}
     outers: dict[int, list[int]] = {}
@@ -204,11 +415,17 @@ def _nest_boxes(boxes: list[np.ndarray]) -> dict[int, list[int]]:
 
 def _mesh_discrete_volume(verts, faces, element_size, save, gui, verbose) -> Mesh:
     """Tetrahedralise the volumes bounded by closed triangulated shells, keeping
-    the given surface triangles (no reparametrisation)."""
+    the given surface triangles (no reparametrisation).
+
+    The triangles are split into shells (connected components through shared
+    vertices), each loaded into gmsh as a discrete surface; shells are nested
+    into volumes with cavities (:func:`_nest_boxes`), and the interior is
+    filled with HXT. Arguments as in :func:`mesh_surface_3d`.
+    """
     import scipy.sparse as sps
     from scipy.sparse.csgraph import connected_components
 
-    faces = np.asarray(faces, np.int64)
+    faces = drop_duplicate_faces(faces)  # also when the surface was not cleaned
     # shells = connected components of the face graph (faces sharing a vertex)
     nf = len(faces)
     inc = sps.csr_matrix((np.ones(3 * nf), (np.repeat(np.arange(nf), 3), faces.ravel())))
@@ -247,14 +464,56 @@ def mesh_surface_3d(
     """Tetrahedral mesh of the volume(s) enclosed by a triangulated surface.
 
     The surface is cleaned and decimated to ``element_size`` (:func:`clean_surface`)
-    and split into patches at sharp edges (``angle`` in degrees). By default that
-    surface mesh is kept and only the interior is tetrahedralised, which is
-    robust for any closed manifold surface. ``remesh_surface=True`` lets gmsh
-    reparametrise and remesh the patches instead (smoother size grading, but it
-    can fail on small, smooth, closed shells). Nested shells become cavities.
+    and checked for self-intersections. By default that surface mesh is kept
+    and only the interior is tetrahedralised, which is robust for any closed
+    manifold surface. ``remesh_surface=True`` lets gmsh split the surface into
+    patches at sharp edges (``angle``), reparametrise and remesh them instead
+    (smoother size grading, but it can fail on small, smooth, closed shells).
+    Nested shells become cavities.
+
+    Parameters
+    ----------
+    verts : ndarray, shape (n, 3)
+        Vertex positions ``(x, y, z)`` in voxels (e.g. from :func:`surface_3d`).
+    faces : ndarray, shape (m, 3)
+        Triangles; the surface must be closed.
+    element_size : float
+        Target (maximum) tetrahedron edge length in voxels.
+    angle : float
+        Only with ``remesh_surface=True``: dihedral angle in degrees above
+        which an edge is treated as a sharp feature (patch boundary).
+    clean : bool
+        Run :func:`clean_surface` and the self-intersection check first. Set
+        to ``False`` only for a surface that is already gmsh-ready.
+    remesh_surface : bool
+        Let gmsh remesh the surface (see above) instead of keeping it.
+    save, gui, verbose
+        As in :func:`mesh_polygons_2d`.
+
+    Returns
+    -------
+    Mesh
+        3D mesh of tet4 elements.
+
+    Raises
+    ------
+    ValueError
+        If the cleaned surface intersects itself (features thinner than about
+        ``element_size``); the message lists where, and alternatives.
     """
     if clean:
         verts, faces = clean_surface(verts, faces, element_size)
+        bad = surface_self_intersections(verts, faces)
+        if len(bad):
+            c = np.asarray(verts)[faces[bad[:, 0]]].mean(axis=1)
+            where = ", ".join(f"({x:.0f}, {y:.0f}, {z:.0f})" for x, y, z in c[:3])
+            raise ValueError(
+                f"the simplified surface intersects itself at {len(bad)} place(s), e.g. near (x, y, z) "
+                f"{where}: features thinner than ~element_size (thin walls/ligaments, pores at the "
+                "border) do not survive simplification. Use a regular mesh restricted to the mask "
+                "instead: meshing.structured_mesh(None, element_size, mask=mask), or try a larger "
+                "sigma / element_size, or clean the mask (binary opening/closing)."
+            )
     if not remesh_surface:
         return _mesh_discrete_volume(verts, faces, element_size, save, gui, verbose)
     with gmsh_session(verbose):
@@ -289,10 +548,37 @@ def mesh_image_3d(
     angle: float = 40.0,
     **kw,
 ) -> Mesh:
-    """Volume/mask -> marching cubes -> gmsh tetrahedral mesh.
+    """Mesh the material region of a 3D volume: marching cubes, then gmsh tetrahedra.
 
-    ``step_size`` (marching-cubes stride) defaults to 1; the surface is then
-    decimated to the element size by :func:`clean_surface`.
+    The boundary surface from :func:`surface_3d` is passed to
+    :func:`mesh_surface_3d`. For porous or thin-walled samples, mesh a
+    smooth :func:`envelope` of the mask instead of the mask itself, or use
+    :func:`structured_mesh` with ``mask=``.
+
+    Parameters
+    ----------
+    volume : array or Image
+        Boolean mask (e.g. from :func:`segment`) or grey volume ``[z, y, x]``.
+    element_size : float
+        Target tetrahedron edge length in voxels.
+    level : float, optional
+        Iso-level for a grey volume; default Otsu's threshold.
+    sigma : float
+        Gaussian blur (voxels) before marching cubes.
+    step_size : int, optional
+        Marching-cubes stride in voxels; default 1. The surface is decimated
+        to ``element_size`` afterwards anyway, so a larger stride only saves
+        time.
+    angle : float
+        See :func:`mesh_surface_3d` (only used with ``remesh_surface=True``).
+    **kw
+        Passed to :func:`mesh_surface_3d` (``clean``, ``remesh_surface``,
+        ``save``, ``gui``, ``verbose``).
+
+    Returns
+    -------
+    Mesh
+        3D mesh of tet4 elements.
     """
     step = step_size or 1
     verts, faces = surface_3d(volume, level=level, sigma=sigma, step_size=step)

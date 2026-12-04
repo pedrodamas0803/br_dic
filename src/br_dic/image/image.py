@@ -17,17 +17,32 @@ from .io import load_image
 
 
 class Image:
-    """Grey-level image (2D) or volume (3D).
+    """Grey-level image (2D) or volume (3D) stored on a compute device, with
+    sub-pixel interpolation.
 
     Parameters
     ----------
-    data : array-like
-        Pixel values, indexed ``[y, x]`` or ``[z, y, x]``.
+    data : array-like or Image
+        Pixel values, indexed ``[y, x]`` or ``[z, y, x]``. An :class:`Image`
+        is accepted and its pixels are reused.
     order : int
-        Interpolation order: 1 (linear, Numba-parallel on CPU) or 3 (cubic
-        B-spline, the default and recommended for DIC).
+        Spline interpolation order, 0 to 5. In practice 1 (linear,
+        Numba-parallel on CPU) or 3 (cubic B-spline, the default and
+        recommended for DIC).
     backend : Backend, optional
         Device to store the image on (default: :func:`get_backend`).
+    dtype : dtype
+        Storage type of the pixels (default float32).
+
+    Attributes
+    ----------
+    pix : ndarray or cupy.ndarray
+        The pixels, on the backend's device.
+
+    Raises
+    ------
+    ValueError
+        If ``data`` is not 2D/3D or ``order`` is outside 0..5.
     """
 
     def __init__(self, data, order: int = 3, backend: Backend | None = None, dtype=np.float32):
@@ -45,30 +60,51 @@ class Image:
     # ------------------------------------------------------------------ basics
     @classmethod
     def from_file(cls, path: str | Path, order: int = 3, backend: Backend | None = None, **kw):
-        """Load with :func:`br_dic.image.load_image` (tif, png, h5, npy, raw...)."""
+        """Load an image file into a new :class:`Image`.
+
+        Parameters
+        ----------
+        path : str or Path
+            File to read with :func:`br_dic.image.load_image` (tif, png, h5,
+            npy, raw...).
+        order, backend
+            As in the constructor.
+        **kw
+            Passed to :func:`load_image` (``dataset``, ``shape``, ``dtype``,
+            ``key``).
+        """
         return cls(load_image(path, **kw), order=order, backend=backend)
 
     @property
     def ndim(self) -> int:
+        """Number of dimensions, 2 or 3."""
         return self.pix.ndim
 
     @property
     def shape(self) -> tuple[int, ...]:
+        """Array shape, ``(ny, nx)`` or ``(nz, ny, nx)``."""
         return tuple(self.pix.shape)
 
     @property
     def extent(self) -> np.ndarray:
-        """Largest valid coordinate along each of x, y[, z]."""
+        """Largest valid coordinate along each of x, y[, z], i.e. ``(nx-1, ny-1[, nz-1])``.
+
+        Valid coordinates go from 0 (centre of the first pixel) to
+        ``extent`` (centre of the last pixel).
+        """
         return np.array(self.shape[::-1], dtype=float) - 1.0
 
     def numpy(self) -> np.ndarray:
+        """Pixels as a NumPy array in host memory (copied from the GPU if needed)."""
         return to_numpy(self.pix)
 
     def copy(self) -> Image:
+        """Independent copy (pixels duplicated, same order and backend)."""
         return Image(self.pix.copy(), order=self.order, backend=self.backend)
 
     def with_data(self, data) -> Image:
-        """New image with the same settings and different pixels."""
+        """New image with the same order and backend and different pixels
+        (``data`` is moved to the device and converted to float32)."""
         return Image(data, order=self.order, backend=self.backend)
 
     def __repr__(self) -> str:
@@ -76,7 +112,12 @@ class Image:
 
     # ----------------------------------------------------------- interpolation
     def _coefficients(self):
-        """B-spline coefficients, computed once (order > 1)."""
+        """Array that :meth:`interp` reads from.
+
+        For ``order <= 1`` the pixels themselves. For higher orders the
+        B-spline coefficients (``spline_filter``, mirror boundary), computed
+        on first use and cached, so repeated interpolations are cheap.
+        """
         if self.order <= 1:
             return self.pix
         if self._coeffs is None:
@@ -86,12 +127,38 @@ class Image:
         return self._coeffs
 
     def inside(self, coords) -> np.ndarray:
-        """Boolean mask of the points (N, ndim) that fall inside the image."""
+        """Test which points fall inside the image.
+
+        Parameters
+        ----------
+        coords : array-like, shape (N, ndim)
+            Points in ``(x, y[, z])`` pixel coordinates (NumPy or CuPy).
+
+        Returns
+        -------
+        ndarray of bool, shape (N,)
+            ``True`` where ``0 <= coord <= extent`` along every axis (between
+            the first and last pixel centres, edges included). NumPy array.
+        """
         c = to_numpy(coords)
         return np.all((c >= 0) & (c <= self.extent), axis=1)
 
     def interp(self, coords):
-        """Grey level at points ``coords`` (N, ndim) in (x, y[, z]) order."""
+        """Interpolate grey levels at arbitrary (sub-pixel) points.
+
+        Parameters
+        ----------
+        coords : array-like, shape (N, ndim)
+            Points in ``(x, y[, z])`` pixel coordinates.
+
+        Returns
+        -------
+        ndarray or cupy.ndarray, shape (N,)
+            Values on the image's device. Uses the Numba kernel for
+            ``order == 1`` on CPU (points outside clamped to the border),
+            otherwise ``map_coordinates`` on the spline coefficients (points
+            outside mirrored).
+        """
         xp = self.backend.xp
         coords = xp.asarray(coords, dtype=xp.float64)
         if self.order == 1 and NUMBA_AVAILABLE and not self.backend.is_gpu:
@@ -104,12 +171,37 @@ class Image:
         )
 
     def gradient_images(self) -> list:
-        """Centred-difference gradient images, in (d/dx, d/dy[, d/dz]) order."""
+        """Pixel-wise grey-level gradient, as one image per direction.
+
+        Computed with centred finite differences (one-sided on the borders,
+        :func:`numpy.gradient`), on the device.
+
+        Returns
+        -------
+        list of arrays
+            ``[d/dx, d/dy[, d/dz]]`` (coordinate order, reversed from the
+            array axes), each with the image's shape.
+        """
         g = self.backend.xp.gradient(self.pix)
         return list(g[::-1])
 
     def interp_grad(self, coords):
-        """Grey-level gradient at points (N, ndim) -> (N, ndim) in (x, y[, z]) order."""
+        """Interpolate the grey-level gradient at arbitrary points.
+
+        Each finite-difference gradient image (:meth:`gradient_images`) is
+        interpolated with the image's ``order``. The spline coefficients of
+        the gradient images are recomputed on every call (not cached).
+
+        Parameters
+        ----------
+        coords : array-like, shape (N, ndim)
+            Points in ``(x, y[, z])`` pixel coordinates.
+
+        Returns
+        -------
+        array, shape (N, ndim)
+            Gradient ``(df/dx, df/dy[, df/dz])`` at each point, on the device.
+        """
         xp = self.backend.xp
         coords = xp.asarray(coords, dtype=xp.float64)
         out = xp.empty(coords.shape, dtype=self.pix.dtype)

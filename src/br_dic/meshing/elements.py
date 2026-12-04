@@ -16,11 +16,15 @@ import numpy as np
 
 
 def _simplex_N(xi):
+    """Linear simplex (tri3 / tet4) shape functions at reference points ``xi``
+    (p, dim): ``N = [1 - sum(xi), xi_1, ..., xi_dim]``, shape (p, dim + 1)."""
     return np.column_stack([1.0 - xi.sum(axis=1), xi])
 
 
 def _simplex_dN(dim):
-    d = np.vstack([-np.ones(dim), np.eye(dim)])
+    """Return ``f(xi) -> (p, dim + 1, dim)``, the (constant) reference
+    gradients of the linear simplex shape functions, repeated at each point."""
+    d =np.vstack([-np.ones(dim), np.eye(dim)])
 
     def f(xi):
         return np.broadcast_to(d, (len(xi), dim + 1, dim)).copy()
@@ -38,6 +42,10 @@ _HEX_SIGNS = np.array(
 
 
 def _box_N(signs):
+    """Return the (bi/tri)linear shape functions of a quad4 / hex8 on
+    ``[-1, 1]^dim``: ``f(xi) -> (p, n)`` with
+    ``N_a = prod_d (1 + xi_d s_ad) / 2^dim``, ``s_a`` the corner signs of node ``a``."""
+
     def f(xi):
         return np.prod(1.0 + xi[:, None, :] * signs[None], axis=2) / len(signs)
 
@@ -45,6 +53,8 @@ def _box_N(signs):
 
 
 def _box_dN(signs):
+    """Return the reference gradients of :func:`_box_N`:
+    ``f(xi) -> (p, n, dim)`` with ``[p, a, d] = dN_a / dxi_d``."""
     dim = signs.shape[1]
 
     def f(xi):
@@ -63,6 +73,12 @@ def _box_dN(signs):
 
 @cache
 def _tri_samples(n: int):
+    """Regular sampling of the reference triangle for pixel-wise integration.
+
+    The triangle is split into ``n^2`` equal sub-triangles and their centroids
+    are returned, each with weight ``0.5 / n^2`` (the weights sum to the
+    reference area 1/2). Returns ``(points (n^2, 2), weights (n^2,))``.
+    """
     pts = []
     for i in range(n):
         for j in range(n - i):
@@ -75,7 +91,13 @@ def _tri_samples(n: int):
 
 @cache
 def _tet_samples(n: int):
-    c = (np.arange(n) + 0.5) / n
+    """Regular sampling of the reference tetrahedron for pixel-wise integration.
+
+    Centres of an ``n^3`` cell grid over the unit cube, kept if inside the
+    tetrahedron (``x + y + z < 1``); the centroid alone if none is. Equal
+    weights summing to the reference volume 1/6. Returns ``(points, weights)``.
+    """
+    c =(np.arange(n) + 0.5) / n
     g = np.stack(np.meshgrid(c, c, c, indexing="ij"), -1).reshape(-1, 3)
     g = g[g.sum(axis=1) < 1.0]
     if len(g) == 0:
@@ -85,13 +107,19 @@ def _tet_samples(n: int):
 
 @cache
 def _box_samples(n: int, dim: int):
-    c = -1.0 + (2 * np.arange(n) + 1.0) / n
+    """Regular sampling of the reference square/cube ``[-1, 1]^dim``: centres
+    of an ``n^dim`` grid of equal cells, with equal weights summing to the
+    reference measure ``2^dim``. Returns ``(points, weights)``."""
+    c =-1.0 + (2 * np.arange(n) + 1.0) / n
     g = np.stack(np.meshgrid(*([c] * dim), indexing="ij"), -1).reshape(-1, dim)
     return g, np.full(len(g), 2.0**dim / len(g))
 
 
 def _box_gauss(dim):
-    a = 1 / np.sqrt(3)
+    """2-point-per-direction Gauss-Legendre rule on ``[-1, 1]^dim`` (points
+    ``±1/sqrt(3)``, unit weights): exact for the (bi/tri)linear stiffness
+    integrands. Returns ``(points (2^dim, dim), weights (2^dim,))``."""
+    a =1 / np.sqrt(3)
     g = np.stack(np.meshgrid(*([[-a, a]] * dim), indexing="ij"), -1).reshape(-1, dim)
     return g, np.ones(len(g))
 
@@ -101,6 +129,41 @@ def _box_gauss(dim):
 
 @dataclass(frozen=True)
 class ElementType:
+    """Description of one linear finite-element type (see :data:`ELEMENTS`).
+
+    Attributes
+    ----------
+    name : str
+        ``"tri3"``, ``"quad4"``, ``"tet4"`` or ``"hex8"``.
+    dim : int
+        Space dimension, 2 or 3.
+    n_nodes : int
+        Nodes per element.
+    vtk_id, gmsh_id : int
+        Cell type numbers in VTK and gmsh.
+    shape : callable
+        ``shape(xi)``: shape function values at reference points ``xi``
+        (p, dim) -> (p, n_nodes).
+    dshape : callable
+        ``dshape(xi)``: their gradients with respect to ``xi``
+        -> (p, n_nodes, dim).
+    samples : callable
+        ``samples(n)`` -> ``(points, weights)``: regular sub-sampling of the
+        reference element with about ``n`` points per direction, used for the
+        pixel-wise DIC integration. Weights sum to the reference element's
+        area/volume.
+    gauss : (ndarray, ndarray)
+        Gauss quadrature ``(points, weights)`` for stiffness-type integrals.
+    centroid : ndarray, shape (dim,)
+        Reference coordinates of the element centre.
+    facets : tuple of tuple of int
+        Local node indices of each edge (2D) or face (3D) of the element
+        boundary, consistently oriented (counter-clockwise around the element
+        in 2D, outward normal in 3D, for a positively oriented element).
+    edges : tuple of (int, int)
+        Local node indices of each edge, for plotting and size estimates.
+    """
+
     name: str
     dim: int
     n_nodes: int

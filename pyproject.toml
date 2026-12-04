@@ -25,6 +25,12 @@ gpu = [
 mkl = [
     "pypardiso>=0.4.7",
 ]
+jupyter = [
+    "ipykernel>=7.4.0",
+    "ipympl>=0.10.0",
+    "notebook>=7.6.6",
+    "pyvista[jupyter]>=0.49.3",
+]
 
 [project.scripts]
 br-dic-info = "br_dic.backend:main"
@@ -37,6 +43,11 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
+]
+notebook = [
+    "ipykernel>=7.4.0",
+    "ipympl>=0.10.0",
+    "pyvista[jupyter]>=0.49.3",
 ]
 
 [tool.pytest.ini_options]
