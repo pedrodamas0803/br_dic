@@ -313,7 +313,11 @@ class DIC:
         Reference image ``f`` and deformed image ``g``, 2D ``[y, x]`` or 3D
         ``[z, y, x]``, same shape. Converted to float32 NumPy arrays (the
         :class:`Image` interpolation order is not kept: ``interp_order`` is
-        used instead).
+        used instead). An array already in float32 (e.g. a lazily memory-mapped
+        ``.npy`` from :func:`br_dic.image.load_image`) is kept as-is rather than
+        copied, so it stays disk-backed until something actually reads it
+        (:meth:`run` touches the whole array once per pyramid level, through
+        :func:`br_dic.image.processing.bin_image`).
     mesh : Mesh
         Mesh in the reference image's pixel coordinates ``(x, y[, z])``, with
         the same dimension as the images.
@@ -340,8 +344,10 @@ class DIC:
                 raise TypeError(f"unknown option {k!r}")
             setattr(self.opts, k, v)
         self.backend: Backend = get_backend(self.opts.device)
-        self.f = to_numpy(ref.pix if isinstance(ref, Image) else ref).astype(np.float32)
-        self.g = to_numpy(deformed.pix if isinstance(deformed, Image) else deformed).astype(np.float32)
+        # copy=False: an array already in float32 (e.g. a memory-mapped .npy) is kept
+        # as-is instead of being pulled fully into RAM here, see the class docstring.
+        self.f = to_numpy(ref.pix if isinstance(ref, Image) else ref).astype(np.float32, copy=False)
+        self.g = to_numpy(deformed.pix if isinstance(deformed, Image) else deformed).astype(np.float32, copy=False)
         if self.f.shape != self.g.shape:
             raise ValueError("reference and deformed images must have the same shape")
         if self.f.ndim != mesh.ndim:

@@ -170,27 +170,33 @@ class Image:
             self._coefficients(), idx, order=self.order, mode="mirror", prefilter=False
         )
 
-    def gradient_images(self) -> list:
-        """Pixel-wise grey-level gradient, as one image per direction.
+    def gradient_images(self):
+        """Pixel-wise grey-level gradient, one image per direction.
 
         Computed with centred finite differences (one-sided on the borders,
-        :func:`numpy.gradient`), on the device.
+        :func:`numpy.gradient`), on the device. Yielded one axis at a time
+        (rather than returned as a list) so that :meth:`interp_grad` never
+        holds more than one extra full-size array at once.
 
-        Returns
-        -------
-        list of arrays
-            ``[d/dx, d/dy[, d/dz]]`` (coordinate order, reversed from the
-            array axes), each with the image's shape.
+        Yields
+        ------
+        array
+            ``d/dx``, then ``d/dy[, d/dz]`` (coordinate order, reversed from
+            the array axes), each with the image's shape.
         """
-        g = self.backend.xp.gradient(self.pix)
-        return list(g[::-1])
+        xp = self.backend.xp
+        for axis in reversed(range(self.pix.ndim)):
+            yield xp.gradient(self.pix, axis=axis)
 
     def interp_grad(self, coords):
         """Interpolate the grey-level gradient at arbitrary points.
 
         Each finite-difference gradient image (:meth:`gradient_images`) is
-        interpolated with the image's ``order``. The spline coefficients of
-        the gradient images are recomputed on every call (not cached).
+        interpolated with the image's ``order``, one axis at a time (so at
+        most one extra full-size gradient image and one extra full-size
+        spline-coefficient array are alive at once, instead of all ``ndim``
+        of each). The spline coefficients of the gradient images are
+        recomputed on every call (not cached).
 
         Parameters
         ----------
