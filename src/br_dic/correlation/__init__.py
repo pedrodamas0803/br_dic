@@ -11,6 +11,7 @@ from .regularization import (
     stiffness_matrix,
     tikhonov_operator,
 )
+from .sequence import SequenceStep, correlate_sequence
 from .solvers import SparseSolver
 
 __all__ = [
@@ -20,9 +21,11 @@ __all__ = [
     "DICResult",
     "PreAligner",
     "PreAlignment",
+    "SequenceStep",
     "SparseSolver",
     "auto_translation",
     "correlate",
+    "correlate_sequence",
     "equilibrium_gap_operator",
     "fft_translation",
     "initial_displacement",

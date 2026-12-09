@@ -96,6 +96,29 @@ def test_convergence_feedback(pair2d, capsys):
     assert res2.iterations == 2 and not res2.converged
 
 
+def test_stable_iters_requires_consecutive_convergence(pair2d):
+    f, g, u = pair2d
+    m = structured_mesh(((40, 216), (40, 216)), 16)
+
+    seen = []
+
+    def cb(info):
+        seen.append(info)
+
+    res1 = correlate(f, g, m, stable_iters=1, verbose=False, callback=cb)
+    seen.clear()
+    res5 = correlate(f, g, m, stable_iters=5, verbose=False, callback=cb)
+
+    assert res5.iterations >= res1.iterations  # at least as many GN iterations needed
+    assert res5.converged and res1.converged
+    assert np.abs(res5.displacement - u(m.nodes)).max() < 0.1
+
+    from br_dic import DICOptions
+
+    with pytest.raises(ValueError):
+        DIC(f, g, m, DICOptions(stable_iters=0, verbose=False))
+
+
 def test_options_object_is_not_modified(pair2d):
     from br_dic import DICOptions
 
@@ -198,3 +221,122 @@ def test_prealigner_widget():
     al2 = PreAligner(f, g, auto=True)
     assert np.allclose(al2.translation, [3.0, -2.0, 1.5], atol=0.5)
     PreAligner(f[0], g[0])  # 2D
+
+
+def _save_sequence(tmp_path, f, translations):
+    paths = []
+    for i, t in enumerate(translations):
+        frame = warp_image(f, affine(t, np.zeros((2, 2))))
+        p = tmp_path / f"frame_{i:03d}.npy"
+        np.save(p, frame.astype(np.float32))
+        paths.append(p)
+    return paths
+
+
+def test_correlate_sequence_fixed_reference(tmp_path):
+    from br_dic import correlate_sequence
+
+    f = speckle_pattern((128, 128), grain=2.0, seed=10)
+    m = structured_mesh(((20, 108), (20, 108)), 16)
+    translations = [[0.0, 0.0], [1.0, 0.4], [2.3, 1.1], [3.6, 2.0]]
+    paths = _save_sequence(tmp_path, f, translations)
+
+    steps = list(correlate_sequence(paths, m, verbose=False))
+    assert [s.index for s in steps] == [1, 2, 3]
+    assert all(s.reference_index == 0 for s in steps)  # always against frame 0
+    for s, t in zip(steps, translations[1:]):
+        assert np.abs(s.result.displacement - np.array(t)).max() < 0.1
+
+
+def test_correlate_sequence_warm_start_chains(tmp_path):
+    from br_dic import correlate_sequence
+
+    f = speckle_pattern((128, 128), grain=2.0, seed=14)
+    m = structured_mesh(((20, 108), (20, 108)), 16)
+    translations = [[0.0, 0.0], [5.0, -3.0], [5.3, -2.8], [5.6, -2.6]]
+    paths = _save_sequence(tmp_path, f, translations)
+
+    steps = list(correlate_sequence(paths, m, scales=2, max_iter=50, verbose=False))
+    # frame 1's own correlation (large jump, no warm start) needs more GN
+    # iterations than frames 2 and 3, which start from the previous U.
+    assert steps[1].result.iterations <= steps[0].result.iterations
+    assert steps[2].result.iterations <= steps[0].result.iterations
+
+
+def test_correlate_sequence_bin_factor(tmp_path):
+    from br_dic import correlate_sequence
+
+    f = speckle_pattern((320, 320), grain=4.0, seed=13)
+    bin_factor = 2
+    m = structured_mesh(((20, 140), (20, 140)), 20)  # sized for the binned (160, 160) frames
+    translations = [[0.0, 0.0], [4.0, -2.0], [8.0, -4.0]]  # full-resolution pixels
+    paths = _save_sequence(tmp_path, f, translations)
+
+    steps = list(correlate_sequence(paths, m, bin_factor=bin_factor, verbose=False))
+    for s, t in zip(steps, translations[1:]):
+        expected = np.array(t) / bin_factor
+        assert np.abs(s.result.displacement - expected).max() < 0.1
+
+
+def test_correlate_sequence_normalize_handles_photometric_drift(tmp_path):
+    from br_dic import correlate_sequence
+
+    f = speckle_pattern((160, 160), grain=3.0, seed=11)
+    m = structured_mesh(((20, 140), (20, 140)), 20)
+    translations = [[0.0, 0.0], [2.0, -1.0], [4.0, -2.0]]
+    gains = [1.0, 0.7, 1.4]  # simulated illumination drift
+    offsets = [0.0, 10.0, -5.0]
+
+    paths = []
+    for i, (t, gain, off) in enumerate(zip(translations, gains, offsets)):
+        frame = warp_image(f, affine(t, np.zeros((2, 2))))
+        p = tmp_path / f"frame_{i:03d}.npy"
+        np.save(p, (gain * frame + off).astype(np.float32))
+        paths.append(p)
+
+    steps = list(correlate_sequence(paths, m, normalize=True, verbose=False))
+    for s, t in zip(steps, translations[1:]):
+        assert np.abs(s.result.displacement - np.array(t)).max() < 0.1
+
+
+def test_correlate_sequence_residual_threshold_rereferences(tmp_path):
+    from br_dic import correlate_sequence
+
+    f = speckle_pattern((160, 160), grain=3.0, seed=12)
+    m = structured_mesh(((20, 140), (20, 140)), 20)
+    translations = [[0.0, 0.0], [1.0, 0.5], [2.0, 1.0]]
+    paths = _save_sequence(tmp_path, f, translations)
+
+    # a near-zero threshold forces a re-reference after every step
+    steps = list(correlate_sequence(paths, m, residual_threshold=1e-6, verbose=False))
+    assert [s.reference_index for s in steps] == [0, 1]
+    assert all(s.result.converged for s in steps)
+
+
+def test_correlate_sequence_monitor(tmp_path):
+    from br_dic import ConvergenceMonitor, correlate_sequence
+
+    f = speckle_pattern((128, 128), grain=2.0, seed=15)
+    m = structured_mesh(((20, 108), (20, 108)), 16)
+    translations = [[0.0, 0.0], [1.0, 0.4], [2.3, 1.1]]
+    paths = _save_sequence(tmp_path, f, translations)
+
+    mon = ConvergenceMonitor(metrics=("residual_rms",), notebook=False)
+    steps = list(correlate_sequence(paths, m, scales=2, monitor=mon, verbose=False))
+
+    # the same monitor instance accumulated history across every frame
+    assert len(mon.history) == sum(len(s.result.history) for s in steps)
+    assert mon.figure is not None
+
+    with pytest.raises(ValueError):
+        list(correlate_sequence(paths, m, monitor=mon, callback=mon))
+
+
+def test_correlate_sequence_rejects_short_sequence_and_bad_bin_factor():
+    from br_dic import correlate_sequence
+
+    m = structured_mesh(((0, 10), (0, 10)), 5)
+    with pytest.raises(ValueError):
+        list(correlate_sequence(["only_one.npy"], m))
+    with pytest.raises(ValueError):
+        list(correlate_sequence(["a.npy", "b.npy"], m, bin_factor=0))

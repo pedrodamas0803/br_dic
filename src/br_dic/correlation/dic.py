@@ -44,6 +44,13 @@ class DICOptions:
         Convergence threshold on ``|dU| / |U|``, the norm of the update over
         the norm of the current DOF vector. A level also stops when the
         largest update component falls below ``1e-5`` pixel (of that level).
+    stable_iters : int
+        Require ``tol`` (or the ``1e-5`` px criterion) to hold for this many
+        *consecutive* iterations before declaring convergence, instead of
+        stopping at the first iteration that meets it. Guards against a
+        single noisy iteration (e.g. a small oscillation under
+        regularisation) triggering a premature stop. 1 (default) keeps the
+        original one-shot behaviour.
     regularization : {None, "tikhonov", "laplacian", "equilibrium_gap"}
         Penalty added to the image term on the finest level (see
         :mod:`br_dic.correlation.regularization`). ``"eg"`` is accepted as an
@@ -105,6 +112,7 @@ class DICOptions:
 
     max_iter: int = 50
     tol: float = 1e-3
+    stable_iters: int = 1
     regularization: str | None = None
     reg_length: float | None = None
     nu: float = 0.3
@@ -356,6 +364,8 @@ class DIC:
             raise ValueError("reg_length is required with regularization")
         if int(self.opts.scales) < 1:
             raise ValueError(f"scales must be >= 1 (1 = no multiscale), got {self.opts.scales}")
+        if int(self.opts.stable_iters) < 1:
+            raise ValueError(f"stable_iters must be >= 1, got {self.opts.stable_iters}")
         self.mesh = mesh
 
     def _log(self, msg):
@@ -453,8 +463,9 @@ class DIC:
 
         Each iteration: residual ``r = f(x) - g(x + u(x))``, right-hand side
         ``b = Phi^T (w r grad f) - a L U``, update ``dU = (H + a L)^-1 b``.
-        Stops when ``|dU| / |U| < tol``, ``max |dU| < 1e-5`` px, the callback
-        returns ``True``, or after ``max_iter`` iterations.
+        Stops when ``|dU| / |U| < tol`` or ``max |dU| < 1e-5`` px hold for
+        ``stable_iters`` consecutive iterations, the callback returns
+        ``True``, or after ``max_iter`` iterations.
 
         Parameters
         ----------
@@ -559,6 +570,7 @@ class DIC:
         )
         history, converged = [], False
         rms0 = g0 = None
+        stable = 0
         for it in range(1, o.max_iter + 1):
             t_it = time.perf_counter()
             r, n_out = residual(U)
@@ -598,7 +610,8 @@ class DIC:
             stop = False
             if o.callback is not None:
                 stop = bool(o.callback({**info, "U": U * fac}))
-            if err < o.tol or dU_max < 1e-5:
+            stable = stable + 1 if (err < o.tol or dU_max < 1e-5) else 0
+            if stable >= o.stable_iters:
                 converged = True
                 break
             if stop:
