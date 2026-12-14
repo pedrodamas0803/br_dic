@@ -31,6 +31,9 @@ jupyter = [
     "notebook>=7.6.6",
     "pyvista[jupyter]>=0.49.3",
 ]
+projection = [
+    "astra-toolbox>=2.5.0",
+]
 
 [project.scripts]
 br-dic-info = "br_dic.backend:main"

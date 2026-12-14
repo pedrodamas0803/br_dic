@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -277,6 +277,26 @@ wheels = [
 ]
 
 [[package]]
+name = "astra-toolbox"
+version = "2.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "nvidia-cuda-runtime-cu12" },
+    { name = "nvidia-cufft-cu12" },
+    { name = "scipy" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fc/4c/f51fdaa5abb81e2051b7b07772258ddd007110d0f9b57cf02debc25038b0/astra_toolbox-2.5.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:771671c60aed9181351567dc444d139212a64401072ce61254ad786ddfb5e24c", size = 14482309, upload-time = "2026-06-17T05:22:22.067Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/ef/9ec728bb72375933c281125d4f7684671d1eaaa1a16393d30dcca3d16a69/astra_toolbox-2.5.0-cp312-cp312-win_amd64.whl", hash = "sha256:2a25d643601ea8220f2cf600ee4cf7826b608575446934d9f01501aee8a43997", size = 6546568, upload-time = "2026-06-17T05:22:24.596Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/41/e1fc3901b18b2d342ee6046cdf2651de5c81aed2692498d8aabe649fc1de/astra_toolbox-2.5.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9edd810411d2feff77b6a7b04f14449124654704872d88cc6ff62e862e422696", size = 14406405, upload-time = "2026-06-17T05:22:26.552Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/7a/6f3790847a553b8d8386035fad28ea43b8831052fea0bdc4c90b35770a34/astra_toolbox-2.5.0-cp313-cp313-win_amd64.whl", hash = "sha256:b53a9e0c44036b76e51be9080bfc4e249187bd77dc5115aa13b2b27b72bcb742", size = 6543486, upload-time = "2026-06-17T05:22:28.913Z" },
+    { url = "https://files.pythonhosted.org/packages/88/e1/e0babe47a7a8bf2552ca1f70763a2f9499ab87bc4b400b9ad5e4dca3bbba/astra_toolbox-2.5.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ce502cd035022ac105f85a1e38a9066393a234c10552ad49bbbc7478284ce8a0", size = 14374879, upload-time = "2026-06-17T05:22:30.916Z" },
+    { url = "https://files.pythonhosted.org/packages/85/e8/1a8787cd04c50bfee9a5a93a449238725c8e1fcf09809f571c6082d82732/astra_toolbox-2.5.0-cp314-cp314-win_amd64.whl", hash = "sha256:405300c4c817238fe3d13fbcbfa2f212a132e56a93428a83d0c6b5d7ac679a96", size = 6592799, upload-time = "2026-06-17T05:22:35.86Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/93/c275cd1872ff179dd329ae12cdf5d8fbf1433f61f24d4c5694fc1b168db7/astra_toolbox-2.5.0-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e3c065799f60444e8d9845f88fe5618bdab3688baa30d2cb90e65556967bd9f9", size = 14897137, upload-time = "2026-06-17T05:22:33.517Z" },
+]
+
+[[package]]
 name = "asttokens"
 version = "3.0.2"
 source = { registry = "https://pypi.org/simple" }
@@ -373,6 +393,9 @@ jupyter = [
 mkl = [
     { name = "pypardiso" },
 ]
+projection = [
+    { name = "astra-toolbox" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -387,6 +410,7 @@ notebook = [
 
 [package.metadata]
 requires-dist = [
+    { name = "astra-toolbox", marker = "extra == 'projection'", specifier = ">=2.5.0" },
     { name = "cupy-cuda12x", extras = ["ctk"], marker = "extra == 'gpu'", specifier = ">=14.2.0" },
     { name = "gmsh", specifier = ">=4.15.2" },
     { name = "h5py", specifier = ">=3.16.0" },
@@ -405,7 +429,7 @@ requires-dist = [
     { name = "tifffile", specifier = ">=2026.11.26" },
     { name = "vtk", specifier = ">=9.7.2" },
 ]
-provides-extras = ["gpu", "mkl", "jupyter"]
+provides-extras = ["gpu", "mkl", "jupyter", "projection"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -759,30 +783,30 @@ wheels = [
 
 [package.optional-dependencies]
 cublas = [
-    { name = "nvidia-cublas-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cublas-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
 ]
 cudart = [
-    { name = "nvidia-cuda-runtime-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cuda-runtime-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
 ]
 cufft = [
-    { name = "nvidia-cufft-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cufft-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
 ]
 curand = [
-    { name = "nvidia-curand-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-curand-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
 ]
 cusolver = [
-    { name = "nvidia-cublas-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-cusolver-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-cusparse-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cublas-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "nvidia-cusolver-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "nvidia-cusparse-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
 ]
 cusparse = [
-    { name = "nvidia-cusparse-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
-    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cusparse-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
 ]
 nvrtc = [
-    { name = "nvidia-cuda-nvrtc-cu12", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')" },
+    { name = "nvidia-cuda-nvrtc-cu12", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or platform_machine == 'AMD64' and sys_platform == 'win32'" },
 ]
 
 [[package]]

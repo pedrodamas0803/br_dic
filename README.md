@@ -14,6 +14,7 @@ uv sync                   # core: numpy/scipy/scikit-image/gmsh/vtk/pyvista/numb
 uv sync --extra mkl       # + Intel MKL PARDISO sparse solver (multi-threaded)
 uv sync --extra gpu       # + CuPy (CUDA 12) for GPU interpolation / sparse products
 uv sync --extra jupyter   # + Jupyter Notebook/Lab, ipympl, interactive pyvista (trame)
+uv sync --extra projection # + ASTRA Toolbox, for projection-based DVC (CPU, no GPU needed)
 uv run jupyter lab        # or: uv run jupyter notebook
 uv run br-dic-info        # which accelerations are active
 uv run pytest             # test-suite
@@ -24,9 +25,10 @@ uv run pytest             # test-suite
 | submodule | contents |
 |---|---|
 | `br_dic.image` | `Image` (device-resident, cubic B-spline / Numba-linear interpolation), I/O (TIFF stacks, PNG, **HDF5**, NPY, raw), `rescale`, `resize`, `bin_image`, `crop`, `normalize`, `gamma`, `equalize_hist`, `clahe`, `gaussian`, `median`, `unsharp_mask`, `speckle_pattern`, `warp_image` |
-| `br_dic.meshing` | `Mesh` (tri3/quad4/tet4/hex8, mixed), `segment`, `contours_2d` (marching squares) + `nest_polygons`, `surface_3d` (marching cubes), `mesh_image_2d` / `mesh_image_3d` (gmsh), `structured_mesh` |
+| `br_dic.meshing` | `Mesh` (tri3/quad4/tet4/hex8, mixed), `segment`, `contours_2d` (marching squares) + `nest_polygons`, `surface_3d` (marching cubes), `mesh_image_2d` / `mesh_image_3d` (gmsh), `structured_mesh`, `CellLocator` (point location in tet4/hex8 meshes) |
 | `br_dic.correlation` | `DIC`/`correlate`, `DICOptions`, regularisations `tikhonov`, `laplacian`, `equilibrium_gap`, `SparseSolver` |
 | `br_dic.postprocessing` | strains (small / Green-Lagrange / Hencky), equivalent & principal strains, residual maps, `.vtu`/`.vti`/`.pvd` export, HDF5 results, pyvista & matplotlib plots |
+| `br_dic.projection` | projection-based DVC from parallel-beam radiographs: `ParallelGeometry`, `ParallelProjector` (ASTRA, with `fbp`/`sirt`), `correlate_projections`/`PDVC`, `deformed_volume` |
 
 Coordinates are pixels in `(x, y[, z])` order, `x` along the last array axis.
 Displacement vectors are component-blocked: `U = [ux(nodes), uy(nodes), (uz)]`;
@@ -102,6 +104,50 @@ a previous `DICResult` on the same mesh, or a function `u(points)`.
 See `examples/` for complete 2D and 3D pipelines (`dic2d_plate_with_hole.py`,
 `dvc3d_porous_sphere.py`), the same 2D pipeline as a notebook
 (`dic2d_plate_with_hole.ipynb`), and `show_results_*.py` for the result figures.
+
+## Projection-based DVC (parallel beam)
+
+Measures a 3D displacement field from a **full scan of the reference** and only
+**a few radiographs of each deformed state**, then gives back the deformed 3D
+volume. The reference volume `f`, transported by the FE displacement, is
+projected and compared with the radiographs:
+`min sum_a |p_a - (1 + alpha_a) P_a[f(x*(y))] - beta_a|^2 + w U^T L U`, with
+`x* + u(x*) = y` and an affine grey-level drift `(alpha_a, beta_a)` per angle.
+
+```python
+from br_dic.projection import ParallelGeometry, ParallelProjector, correlate_projections, deformed_volume
+
+full = ParallelProjector(ParallelGeometry(angles_ref, n_det, axis_column=cor), volume_shape)
+f = full.sirt(p_ref)                     # or full.fbp(p_ref): sharp reference, same geometry
+P = ParallelProjector(ParallelGeometry(angles_def, n_det, axis_column=cor), volume_shape)
+res = correlate_projections(f, p_def, P, mesh, scales=2,
+                            regularization="equilibrium_gap", reg_length=24)
+g = deformed_volume(f, mesh, res.U)      # 3D image of the deformed state
+```
+
+* Projections are line integrals (`-log` of flat/dark-corrected transmission),
+  indexed `[angle, row, column]`; detector row `r` sees slice `z = r`.
+* Geometry: rotation axis parallel to `z` through `axis=(ax, ay)` (default: the
+  volume centre), projected on detector column `axis_column` (the centre of
+  rotation). Column of a point: `axis_column + ((x-ax) cos t + (y-ay) sin t) / det_spacing`.
+  No axis tilt: correct it in the radiographs first.
+* ASTRA builds the 2D projection matrix once (CPU `linear`/`strip`/`line`
+  kernels). Projection, the exact adjoint and the sensitivities are sparse products.
+* Rigid-body start (`init_translation=True`, the default): each radiograph is
+  phase-correlated with the projection of the reference. A volume translation
+  `t` shifts view `a` by `(tx cos + ty sin)/det_spacing` columns and `tz` rows,
+  and `t` is fitted by least squares (`projection_translation`; at least two
+  non-parallel views give all three components).
+* The sensitivities `P[grad f . phi]` are built once per scale. For motions
+  larger than the texture size that remain after the rigid start, pass
+  `sensitivity_update=k` (rebuild every `k` iterations) and/or a `warm_start`.
+* Reconstruct the reference **without a smoothing filter**. A blurred reference
+  cannot reproduce sharp radiographs, and the mismatch biases the displacements.
+* Few angles make the problem ill-posed. Use a coarse mesh and/or regularisation.
+  The final residual should reach the radiograph noise level.
+
+See `examples/pdvc3d_parallel.py`. With 3 noisy radiographs it recovers a
+compression + twist field to 0.03 voxel RMS.
 
 ## Algorithm
 

@@ -11,10 +11,12 @@ from .gmsh_mesher import (
     mesh_surface_3d,
     read_msh,
 )
+from .locate import CellLocator
 from .mesh import IntegrationData, Mesh
 from .structured import structured_mesh
 
 __all__ = [
+    "CellLocator",
     "ELEMENTS",
     "ElementType",
     "IntegrationData",
