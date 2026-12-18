@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import scipy.sparse as sp
 
-from .elements import ELEMENTS, VTK_TO_ELEMENT
+from .elements import ELEMENTS, TET_EDGES, TET_FACES, TET_TO_HEXES, VTK_TO_ELEMENT
 
 
 @dataclass
@@ -178,6 +178,46 @@ class Mesh:
         new = -np.ones(self.n_nodes, np.int64)
         new[used] = np.arange(used.sum())
         return Mesh(self.nodes[used], {k: new[v] for k, v in self.cells.items()})
+
+    def tets_to_hexes(self) -> Mesh:
+        """New mesh with each tet4 split into 4 hex8 (other cells kept as they are).
+
+        Each hex joins a tet vertex to the midpoints of its 3 edges, the
+        centroids of its 3 faces and the tet centroid. Added nodes are shared
+        between neighbouring tets, so the mesh stays conforming, and boundary
+        nodes lie on the tet faces, so the boundary and the volume are exactly
+        those of the tet mesh. Hexes are positively oriented (inverted tets
+        are flipped first). The mean hex edge is about a third of the tet edge.
+
+        Returns
+        -------
+        Mesh
+            Original nodes first (same indices), then edge midpoints, face
+            centroids and tet centroids. Unchanged copy if there is no tet4.
+        """
+        if "tet4" not in self.cells:
+            return self.copy()
+        T = self.cells["tet4"].copy()
+        X = self.nodes
+        a, b, c, d = (X[T[:, i]] for i in range(4))
+        flip = np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a) < 0
+        T[flip] = T[flip][:, [0, 2, 1, 3]]
+        nt, nn = len(T), self.n_nodes
+        edges = np.sort(T[:, TET_EDGES], axis=2).reshape(-1, 2)
+        ue, e_inv = np.unique(edges, axis=0, return_inverse=True)
+        faces = np.sort(T[:, TET_FACES], axis=2).reshape(-1, 3)
+        uf, f_inv = np.unique(faces, axis=0, return_inverse=True)
+        local = np.hstack([  # (nt, 15) global ids of the local nodes of TET_TO_HEXES
+            T,
+            nn + e_inv.reshape(nt, 6),
+            nn + len(ue) + f_inv.reshape(nt, 4),
+            (nn + len(ue) + len(uf) + np.arange(nt))[:, None],
+        ])
+        nodes = np.vstack([X, X[ue].mean(axis=1), X[uf].mean(axis=1), X[T].mean(axis=1)])
+        hexes = local[:, TET_TO_HEXES].reshape(-1, 8)
+        cells = {k: v for k, v in self.cells.items() if k != "tet4"}
+        cells["hex8"] = np.vstack([cells["hex8"], hexes]) if "hex8" in cells else hexes
+        return Mesh(nodes, cells)
 
     # -------------------------------------------------------------- geometry
     def element_lengths(self, name: str) -> np.ndarray:

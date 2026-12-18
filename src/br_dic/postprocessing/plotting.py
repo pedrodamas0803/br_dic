@@ -263,42 +263,81 @@ def plot_convergence(history, metrics=("residual_rms", "grad_rel", "dU_rel"), ax
     return axes
 
 
-def plot_residual(result, ax=None, cmap="RdBu_r", vmax: float | None = None):
-    """Show the final residual map of a 2D correlation with matplotlib.
+def plot_residual(result, ax=None, cmap="RdBu_r", vmax: float | None = None, origin=None):
+    """Show the final residual map of a correlation with matplotlib.
 
     Zones of high residual show where the displacement model does not explain
     the images (cracks, out-of-plane motion, reflections, poor convergence).
+    A 2D result is drawn as one map; a 3D result as three orthogonal slices
+    through ``origin``: the ``xy`` plane (``z = z0``), the ``xz`` plane
+    (``y = y0``) and the ``yz`` plane (``x = x0``), in voxel coordinates, with
+    dashed lines marking where the other two slices cut each one.
 
     Parameters
     ----------
     result : DICResult
-        A 2D result (uses :meth:`DICResult.residual_image`).
-    ax : matplotlib.axes.Axes, optional
-        Default: the current axes.
+        Uses :meth:`DICResult.residual_image` and :meth:`DICResult.residual_rms`.
+    ax : matplotlib Axes, or sequence of 3 Axes in 3D, optional
+        Where to draw. Default: the current axes in 2D, a new figure with
+        three panels in 3D.
     cmap : str
         Diverging colormap, centred on 0.
     vmax : float, optional
         Colour range ``[-vmax, vmax]``; default the 99th percentile of
-        ``|residual|``.
+        ``|residual|`` (over the whole image or volume, so the three slices
+        share one scale).
+    origin : tuple of float, optional
+        3D only: ``(x, y, z)`` where the slices cross, in voxels (rounded to
+        the nearest voxel). Default: the centre of the region covered by the
+        integration points.
 
     Returns
     -------
-    matplotlib.axes.Axes
+    matplotlib.axes.Axes, or ndarray of 3 Axes in 3D
         With a colour bar and the residual RMS in the title.
-
-    Raises
-    ------
-    ValueError
-        For a 3D result.
     """
     import matplotlib.pyplot as plt
 
     r = result.residual_image()
-    if r.ndim != 2:
-        raise ValueError("plot_residual is for 2D results (export 3D with write_image)")
-    ax = ax or plt.gca()
     vmax = vmax or float(np.nanpercentile(np.abs(r), 99))
-    im = ax.imshow(r, cmap=cmap, vmin=-vmax, vmax=vmax)
-    plt.colorbar(im, ax=ax, label="residual (normalised grey levels)")
-    ax.set_title(f"residual, rms = {result.residual_rms():.3g}")
+    kw = dict(cmap=cmap, vmin=-vmax, vmax=vmax, interpolation="nearest")
+    label = "residual (normalised grey levels)"
+    title = f"residual, rms = {result.residual_rms():.3g}"
+    if r.ndim == 2:
+        ax = ax or plt.gca()
+        im = ax.imshow(r, **kw)
+        plt.colorbar(im, ax=ax, label=label)
+        ax.set_title(title)
+        return ax
+    if r.ndim != 3:
+        raise ValueError(f"residual image must be 2D or 3D, got shape {r.shape}")
+
+    nz, ny, nx = r.shape
+    if origin is None:
+        c = result.coords
+        origin = (c.min(0) + c.max(0)) / 2
+    x0, y0, z0 = (int(np.clip(np.rint(v), 0, n - 1)) for v, n in zip(origin, (nx, ny, nz)))
+    if ax is None:
+        fig, ax = plt.subplots(1, 3, figsize=(13, 4.5), gridspec_kw={"width_ratios": [nx, nx, ny]},
+                               layout="constrained")
+    else:
+        fig = np.asarray(ax).ravel()[0].figure
+    ax = np.asarray(ax).ravel()
+    if len(ax) != 3:
+        raise ValueError(f"a 3D residual needs 3 axes, got {len(ax)}")
+    # (image, horizontal axis, vertical axis, lines (vertical at, horizontal at), title)
+    panels = [
+        (r[z0], "x", "y", (x0, y0), f"xy plane, z = {z0}"),
+        (r[:, y0], "x", "z", (x0, z0), f"xz plane, y = {y0}"),
+        (r[:, :, x0], "y", "z", (y0, z0), f"yz plane, x = {x0}"),
+    ]
+    for a, (img, h, v, (lv, lh), t) in zip(ax, panels):
+        im = a.imshow(img, **kw)
+        a.axvline(lv, color="0.3", ls="--", lw=0.7)
+        a.axhline(lh, color="0.3", ls="--", lw=0.7)
+        a.set_xlabel(h)
+        a.set_ylabel(v)
+        a.set_title(t, fontsize="medium")
+    fig.colorbar(im, ax=list(ax), label=label, shrink=0.8)
+    fig.suptitle(title)
     return ax

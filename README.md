@@ -25,7 +25,7 @@ uv run pytest             # test-suite
 | submodule | contents |
 |---|---|
 | `br_dic.image` | `Image` (device-resident, cubic B-spline / Numba-linear interpolation), I/O (TIFF stacks, PNG, **HDF5**, NPY, raw), `rescale`, `resize`, `bin_image`, `crop`, `normalize`, `gamma`, `equalize_hist`, `clahe`, `gaussian`, `median`, `unsharp_mask`, `speckle_pattern`, `warp_image` |
-| `br_dic.meshing` | `Mesh` (tri3/quad4/tet4/hex8, mixed), `segment`, `contours_2d` (marching squares) + `nest_polygons`, `surface_3d` (marching cubes), `mesh_image_2d` / `mesh_image_3d` (gmsh), `structured_mesh`, `CellLocator` (point location in tet4/hex8 meshes) |
+| `br_dic.meshing` | `Mesh` (tri3/quad4/tet4/hex8, mixed), `segment`, `contours_2d` (marching squares) + `nest_polygons`, `surface_3d` (marching cubes), `mesh_image_2d` / `mesh_image_3d` (gmsh; `quads=True` / `hexes=True` for quad4 / hex8), `structured_mesh`, `CellLocator` (point location in tet4/hex8 meshes) |
 | `br_dic.correlation` | `DIC`/`correlate`, `DICOptions`, regularisations `tikhonov`, `laplacian`, `equilibrium_gap`, `SparseSolver` |
 | `br_dic.postprocessing` | strains (small / Green-Lagrange / Hencky), equivalent & principal strains, residual maps, `.vtu`/`.vti`/`.pvd` export, HDF5 results, pyvista & matplotlib plots |
 | `br_dic.projection` | projection-based DVC from parallel-beam radiographs: `ParallelGeometry`, `ParallelProjector` (ASTRA, with `fbp`/`sirt`), `correlate_projections`/`PDVC`, `deformed_volume` |
@@ -79,7 +79,7 @@ post.plot_convergence(res)                             # or afterwards
 With the `jupyter` extra (`pip install "br-dic[jupyter]"`) everything works in a
 notebook (JupyterLab, VS Code): `ConvergenceMonitor` redraws in the running
 cell's output, the matplotlib plots (`Mesh.plot`, `plot_convergence`,
-`plot_residual`) show inline (or zoomable with `%matplotlib widget`), and
+`plot_residual`, three orthogonal slices for volumes) show inline (or zoomable with `%matplotlib widget`), and
 `plot_field` shows an interactive 3D view. For volumes, `plot_mesh_slices(mesh,
 volume)` draws the mesh over three orthogonal slices (`style="slices"` for the
 element cross-sections on each slice, `U=res.U, field="E_zz"` to colour them). Choose how pyvista renders with

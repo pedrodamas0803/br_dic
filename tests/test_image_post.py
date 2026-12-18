@@ -143,3 +143,34 @@ def test_plot_mesh_slices(tmp_path):
     p = plot_mesh_slices(m, vol, plotter=pv.Plotter(off_screen=True))
     assert isinstance(p, pv.Plotter)
     p.close()
+
+
+@pytest.mark.parametrize("shape", [(20, 30), (12, 20, 16)])
+def test_plot_residual_2d_and_3d(shape):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from br_dic.correlation import DICResult
+    from br_dic.postprocessing import plot_residual
+
+    ndim = len(shape)
+    rng = np.random.default_rng(0)
+    m = structured_mesh(tuple((2, n - 3) for n in shape[::-1]), 4)
+    grid = np.stack(np.meshgrid(*[np.arange(2, n - 2) for n in shape[::-1]], indexing="ij"), -1)
+    coords = grid.reshape(-1, ndim).astype(float)
+    res = DICResult(m, np.zeros(m.n_dofs), True, 1, coords=coords,
+                    residual=rng.normal(size=len(coords)), weights=np.ones(len(coords)), image_shape=shape)
+    ax = plot_residual(res)
+    if ndim == 2:
+        assert ax.images[0].get_array().shape == shape
+    else:
+        nz, ny, nx = shape
+        assert [a.images[0].get_array().shape for a in ax] == [(ny, nx), (nz, nx), (nz, ny)]
+        assert ax[0].get_title() == f"xy plane, z = {int(np.rint((2 + nz - 3) / 2))}"
+        ax = plot_residual(res, origin=(3, 4, 5))
+        assert [a.get_title() for a in ax] == ["xy plane, z = 5", "xz plane, y = 4", "yz plane, x = 3"]
+        with pytest.raises(ValueError, match="3 axes"):
+            plot_residual(res, ax=plt.subplots(1, 2)[1])
+    plt.close("all")

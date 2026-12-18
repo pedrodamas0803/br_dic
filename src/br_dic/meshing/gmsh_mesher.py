@@ -2,7 +2,8 @@
 
 2D: marching-squares polygons -> plane surfaces (with holes) -> tri3 or quad4.
 3D: marching-cubes triangulation -> discrete surface, classified and
-reparametrised by gmsh -> volume(s) -> tet4 (HXT multi-threaded mesher).
+reparametrised by gmsh -> volume(s) -> tet4 (HXT multi-threaded mesher),
+optionally split into hex8 (4 per tet).
 """
 
 from __future__ import annotations
@@ -107,6 +108,26 @@ def _finish(dim, save, gui, optimize=True):
     if gui:
         gmsh.fltk.run()
     return mesh_from_gmsh_model(dim)
+
+
+def _save_or_show(mesh: Mesh, save, gui, verbose=False) -> None:
+    """Load ``mesh`` into a new gmsh model (one discrete entity), then write it to
+    ``save`` and/or open it in the gmsh window, as :func:`_finish` does for a
+    gmsh-generated mesh."""
+    if not (save or gui):
+        return
+    with gmsh_session(verbose):
+        gmsh.model.add("mesh")
+        e = gmsh.model.addDiscreteEntity(mesh.ndim)
+        xyz = np.zeros((mesh.n_nodes, 3))
+        xyz[:, : mesh.ndim] = mesh.nodes
+        gmsh.model.mesh.addNodes(mesh.ndim, e, np.arange(1, mesh.n_nodes + 1), xyz.ravel())
+        for name, conn in mesh.cells.items():
+            gmsh.model.mesh.addElementsByType(e, ELEMENTS[name].gmsh_id, [], (conn + 1).ravel())
+        if save:
+            gmsh.write(str(save))
+        if gui:
+            gmsh.fltk.run()
 
 
 # -------------------------------------------------------------------------- 2D
@@ -215,6 +236,9 @@ def mesh_image_2d(
 
 
 # -------------------------------------------------------------------------- 3D
+
+# tet edge / mean hex edge after Mesh.tets_to_hexes (measured: ~3.1)
+_TETS_PER_HEX_SIZE = 3.0
 
 
 def _shells(surfaces):
@@ -457,11 +481,12 @@ def mesh_surface_3d(
     angle: float = 40.0,
     clean: bool = True,
     remesh_surface: bool = False,
+    hexes: bool = False,
     save: str | Path | None = None,
     gui: bool = False,
     verbose: bool = False,
 ) -> Mesh:
-    """Tetrahedral mesh of the volume(s) enclosed by a triangulated surface.
+    """Tetrahedral (or hexahedral) mesh of the volume(s) enclosed by a triangulated surface.
 
     The surface is cleaned and decimated to ``element_size`` (:func:`clean_surface`)
     and checked for self-intersections. By default that surface mesh is kept
@@ -469,7 +494,10 @@ def mesh_surface_3d(
     manifold surface. ``remesh_surface=True`` lets gmsh split the surface into
     patches at sharp edges (``angle``), reparametrise and remesh them instead
     (smoother size grading, but it can fail on small, smooth, closed shells).
-    Nested shells become cavities.
+    Nested shells become cavities. With ``hexes=True`` each tetrahedron is
+    then split into 4 hexahedra (:meth:`Mesh.tets_to_hexes`): an all-hex8
+    mesh with the same boundary, the 3D counterpart of ``quads=True`` in
+    :func:`mesh_polygons_2d`.
 
     Parameters
     ----------
@@ -487,20 +515,42 @@ def mesh_surface_3d(
         to ``False`` only for a surface that is already gmsh-ready.
     remesh_surface : bool
         Let gmsh remesh the surface (see above) instead of keeping it.
+    hexes : bool
+        Return hex8 instead of tet4 elements. ``element_size`` stays the
+        target size of the returned elements: the tetrahedra (and the surface
+        decimation) use ``3 * element_size``, since splitting divides the mean
+        edge by about 3. The boundary is therefore resolved about 3 times more
+        coarsely than with tetrahedra of the same ``element_size``. The hexes
+        are valid but not regular (angles from the tetrahedra).
     save, gui, verbose
-        As in :func:`mesh_polygons_2d`.
+        As in :func:`mesh_polygons_2d` (with ``hexes``, the hex mesh is saved
+        and shown).
 
     Returns
     -------
     Mesh
-        3D mesh of tet4 elements.
+        3D mesh of tet4 elements, or hex8 with ``hexes=True``.
 
     Raises
     ------
     ValueError
         If the cleaned surface intersects itself (features thinner than about
-        ``element_size``); the message lists where, and alternatives.
+        the surface element size); the message lists where, and alternatives.
     """
+    if hexes:
+        try:
+            tets = mesh_surface_3d(verts, faces, _TETS_PER_HEX_SIZE * element_size, angle=angle,
+                                   clean=clean, remesh_surface=remesh_surface, verbose=verbose)
+        except ValueError as err:
+            raise ValueError(
+                f"{err} With hexes=True the tetrahedra and the surface use "
+                f"{_TETS_PER_HEX_SIZE:g} * element_size = {_TETS_PER_HEX_SIZE * element_size:g} "
+                "voxels (each tet is then split into 4 hexes): try a smaller element_size, "
+                "or hexes=False."
+            ) from None
+        mesh = tets.tets_to_hexes()
+        _save_or_show(mesh, save, gui, verbose)
+        return mesh
     if clean:
         verts, faces = clean_surface(verts, faces, element_size)
         bad = surface_self_intersections(verts, faces)
@@ -509,7 +559,8 @@ def mesh_surface_3d(
             where = ", ".join(f"({x:.0f}, {y:.0f}, {z:.0f})" for x, y, z in c[:3])
             raise ValueError(
                 f"the simplified surface intersects itself at {len(bad)} place(s), e.g. near (x, y, z) "
-                f"{where}: features thinner than ~element_size (thin walls/ligaments, pores at the "
+                f"{where}: features thinner than ~{element_size:g} voxels, the size the surface was "
+                "simplified to (thin walls/ligaments, pores at the "
                 "border) do not survive simplification. Use a regular mesh restricted to the mask "
                 "instead: meshing.structured_mesh(None, element_size, mask=mask), or try a larger "
                 "sigma / element_size, or clean the mask (binary opening/closing)."
@@ -546,9 +597,11 @@ def mesh_image_3d(
     sigma: float = 1.0,
     step_size: int | None = None,
     angle: float = 40.0,
+    hexes: bool = False,
     **kw,
 ) -> Mesh:
-    """Mesh the material region of a 3D volume: marching cubes, then gmsh tetrahedra.
+    """Mesh the material region of a 3D volume: marching cubes, then gmsh tetrahedra
+    (optionally split into hexahedra).
 
     The boundary surface from :func:`surface_3d` is passed to
     :func:`mesh_surface_3d`. For porous or thin-walled samples, mesh a
@@ -560,7 +613,7 @@ def mesh_image_3d(
     volume : array or Image
         Boolean mask (e.g. from :func:`segment`) or grey volume ``[z, y, x]``.
     element_size : float
-        Target tetrahedron edge length in voxels.
+        Target element edge length in voxels.
     level : float, optional
         Iso-level for a grey volume; default Otsu's threshold.
     sigma : float
@@ -571,6 +624,8 @@ def mesh_image_3d(
         time.
     angle : float
         See :func:`mesh_surface_3d` (only used with ``remesh_surface=True``).
+    hexes : bool
+        hex8 instead of tet4 elements (see :func:`mesh_surface_3d`).
     **kw
         Passed to :func:`mesh_surface_3d` (``clean``, ``remesh_surface``,
         ``save``, ``gui``, ``verbose``).
@@ -578,11 +633,11 @@ def mesh_image_3d(
     Returns
     -------
     Mesh
-        3D mesh of tet4 elements.
+        3D mesh of tet4 elements, or hex8 with ``hexes=True``.
     """
     step = step_size or 1
     verts, faces = surface_3d(volume, level=level, sigma=sigma, step_size=step)
-    return mesh_surface_3d(verts, faces, element_size, angle=angle, **kw)
+    return mesh_surface_3d(verts, faces, element_size, angle=angle, hexes=hexes, **kw)
 
 
 __all__ = [

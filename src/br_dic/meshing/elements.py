@@ -219,3 +219,24 @@ HEX_TO_TETS = np.array(
         for perm in permutations(range(3))
     ]
 )
+
+# Split of a tet4 into 4 hex8 (one per vertex), for :func:`~br_dic.meshing.mesh.tets_to_hexes`.
+# Per-tet local nodes: 0-3 the vertices, 4-9 the midpoints of TET_EDGES, 10-13 the
+# centroids of TET_FACES, 14 the tet centroid. The hex at vertex a of a positively
+# oriented tet (a, b, c, d) (even permutation of 0123) has its xi/eta/zeta axes
+# towards b/c/d, so it is positively oriented too.
+TET_EDGES = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+TET_FACES = ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
+
+
+def _tet_to_hexes():
+    e = {frozenset(v): 4 + i for i, v in enumerate(TET_EDGES)}
+    f = {frozenset(v): 10 + i for i, v in enumerate(TET_FACES)}
+    out = []
+    for a, b, c, d in ((0, 1, 2, 3), (1, 0, 3, 2), (2, 0, 1, 3), (3, 0, 2, 1)):
+        out.append([a, e[frozenset((a, b))], f[frozenset((a, b, c))], e[frozenset((a, c))],
+                    e[frozenset((a, d))], f[frozenset((a, b, d))], 14, f[frozenset((a, c, d))]])
+    return np.array(out)
+
+
+TET_TO_HEXES = _tet_to_hexes()  # (4, 8) indices into the 15 local nodes

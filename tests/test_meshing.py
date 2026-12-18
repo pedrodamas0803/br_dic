@@ -95,6 +95,40 @@ def test_mesh_image_3d_with_cavity():
     assert abs(vol - exact) / exact < 0.05
 
 
+def test_tets_to_hexes_conforming_and_exact():
+    tets = structured_mesh(((0, 20), (0, 30), (0, 10)), 5, "tet4")
+    tets.cells["tet4"][::2] = tets.cells["tet4"][::2][:, [0, 2, 1, 3]]  # inverted tets get flipped
+    m = tets.tets_to_hexes()
+    assert list(m.cells) == ["hex8"] and len(m.cells["hex8"]) == 4 * len(tets.cells["tet4"])
+    assert np.allclose(m.nodes[: tets.n_nodes], tets.nodes)
+    corners = np.array([[-1, -1, -1], [1, 1, 1], [1, -1, 1], [-1, 1, -1.0]])
+    for xi in (ELEMENTS["hex8"].gauss[0], corners):
+        assert m.shape_gradients("hex8", xi)[1].min() > 0  # all positively oriented
+    assert np.isclose(m.volumes().sum(), 6000)
+    # conforming: boundary is the box surface only (no internal gaps)
+    b = m.nodes[m.boundary_nodes()]
+    on_box = np.isclose(b, 0).any(1) | np.isclose(b, [20, 30, 10]).any(1)
+    assert on_box.all()
+    # a linear field is reproduced exactly at the integration points
+    integ = m.integration_points()
+    f = m.nodes @ [1.0, -2.0, 3.0]
+    assert np.allclose(integ.phi @ f, integ.coords @ [1.0, -2.0, 3.0])
+
+
+def test_mesh_image_3d_hexes(tmp_path):
+    z, y, x = np.mgrid[:48, :48, :48]
+    r = np.sqrt((x - 24.0) ** 2 + (y - 24) ** 2 + (z - 24) ** 2)
+    mask = (r < 20) & (r > 8)
+    m = mesh_image_3d(mask, element_size=2, sigma=0.5, hexes=True, save=tmp_path / "h.msh")
+    assert list(m.cells) == ["hex8"]
+    assert m.shape_gradients("hex8", ELEMENTS["hex8"].gauss[0])[1].min() > 0
+    exact = 4 / 3 * np.pi * (20**3 - 8**3)
+    assert abs(m.volumes().sum() - exact) / exact < 0.05
+    assert 1.5 < m.element_size() < 3
+    back = Mesh.read(tmp_path / "h.msh")
+    assert back.n_cells == m.n_cells and np.isclose(back.volumes().sum(), m.volumes().sum())
+
+
 def test_mesh_image_3d_touching_border():
     """Material through the volume, with a pore cut by the border: the surface used to be
     clipped onto the border plane, overlapping triangles there (HXT error or gmsh crash)."""
@@ -120,6 +154,27 @@ def test_structured_mesh_with_mask(element):
     assert abs(m.volumes().sum() / mask.sum() - 1) < 0.1
     full = structured_mesh(((0, 47),) * dim, 4, element=element)
     assert sum(len(c) for c in m.cells.values()) < sum(len(c) for c in full.cells.values())
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_structured_mesh_conform(dim):
+    """Snapping a coarse masked grid to a sphere/disc touching the border on one side."""
+    from br_dic.meshing.structured import _relative_min_jacobians
+
+    N, R = 64, 24.0
+    g = np.mgrid[(slice(N),) * dim]
+    c = np.array([32.0] * (dim - 1) + [8.0])  # array order (z, y, x): cut by the low x border
+    mask = np.sqrt(sum((g[a] - c[a]) ** 2 for a in range(dim))) < R
+    stair = structured_mesh(None, 8, mask=mask)
+    m = structured_mesh(None, 8, mask=mask, conform=True)
+    assert m.n_nodes == stair.n_nodes and _relative_min_jacobians(m, 8).min() >= 0.1
+    err = lambda mesh: abs(mesh.volumes().sum() - mask.sum()) / mask.sum()  # noqa: E731
+    assert err(m) < 0.6 * err(stair) and err(m) < 0.05  # chords of h = 8 on R = 24 cost ~3 %
+    assert np.isclose(m.nodes[:, 0].min(), 0)  # nodes on the cut border stay on it
+    surf = m.boundary_nodes() & (m.nodes[:, 0] > 1e-6)
+    off = np.abs(np.linalg.norm(m.nodes[surf] - c[::-1], axis=1) - R)
+    # surface nodes near the sphere; some are held back where a cell would flatten
+    assert np.median(off) < 8 / 4
 
 
 def test_self_intersecting_surface_is_reported():
