@@ -258,9 +258,11 @@ def test_correlate_sequence_warm_start_chains(tmp_path):
 
     steps = list(correlate_sequence(paths, m, scales=2, max_iter=50, verbose=False))
     # frame 1's own correlation (large jump, no warm start) needs more GN
-    # iterations than frames 2 and 3, which start from the previous U.
-    assert steps[1].result.iterations <= steps[0].result.iterations
-    assert steps[2].result.iterations <= steps[0].result.iterations
+    # iterations, over all levels, than frames 2 and 3, which start from the
+    # previous U (and run only the finest level, warm_scales=1).
+    n_iter = [len(s.result.history) for s in steps]
+    assert n_iter[1] <= n_iter[0]
+    assert n_iter[2] <= n_iter[0]
 
 
 def test_correlate_sequence_bin_factor(tmp_path):
@@ -340,3 +342,147 @@ def test_correlate_sequence_rejects_short_sequence_and_bad_bin_factor():
         list(correlate_sequence(["only_one.npy"], m))
     with pytest.raises(ValueError):
         list(correlate_sequence(["a.npy", "b.npy"], m, bin_factor=0))
+
+
+def test_reference_setup_reuse_matches_fresh_setup(pair2d):
+    from br_dic import DICOptions, ReferenceSetup
+
+    f, g, u = pair2d
+    g2 = warp_image(f, affine([0.6, 1.1], np.zeros((2, 2))))
+    m = structured_mesh(((40, 216), (40, 216)), 16)
+    opts = DICOptions(scales=2, regularization="laplacian", reg_length=40, verbose=False)
+
+    setup = ReferenceSetup(f, m, opts)
+    for gi in (g, g2):  # the second frame reuses levels built for the first
+        fresh = DIC(f, gi, m, opts).run()
+        reused = DIC(f, gi, m, opts).run(setup=setup)
+        assert np.allclose(reused.U, fresh.U, rtol=0, atol=1e-10)
+        assert len(reused.history) == len(fresh.history)
+    assert set(setup.levels) == {0, 1}
+    setup.prune(1)
+    assert set(setup.levels) == {0}
+
+    # a warm-started single-level run reuses level 0 without rebuilding it
+    lvl0 = setup.levels[0]
+    DIC(f, g2, m, opts, scales=1).run(warm_start=fresh, setup=setup)
+    assert setup.levels[0] is lvl0
+
+
+def test_reference_setup_rejects_mismatch(pair2d):
+    from br_dic import DICOptions, ReferenceSetup
+
+    f, g, _ = pair2d
+    m = structured_mesh(((40, 216), (40, 216)), 16)
+    setup = ReferenceSetup(f, m, verbose=False)
+    with pytest.raises(ValueError, match="density"):
+        DIC(f, g, m, DICOptions(density=2.0, verbose=False)).run(setup=setup)
+    with pytest.raises(ValueError, match="mesh"):
+        DIC(f, g, structured_mesh(((40, 216), (40, 216)), 20), verbose=False).run(setup=setup)
+    with pytest.raises(ValueError, match="shape"):
+        DIC(f[:200], g[:200], m, verbose=False).run(setup=setup)
+    # options that do not touch the setup (max_iter, tol, scales...) are allowed
+    DIC(f, g, m, verbose=False, max_iter=5, tol=1e-2).run(setup=setup)
+
+
+def test_correlate_sequence_warm_scales(tmp_path):
+    from br_dic import correlate_sequence
+
+    f = speckle_pattern((128, 128), grain=2.0, seed=16)
+    m = structured_mesh(((20, 108), (20, 108)), 16)
+    translations = [[0.0, 0.0], [4.0, -2.5], [4.4, -2.2], [4.9, -1.8]]
+    paths = _save_sequence(tmp_path, f, translations)
+
+    steps = list(correlate_sequence(paths, m, scales=3, verbose=False))  # warm_scales=1 by default
+    assert {h["scale"] for h in steps[0].result.history} == {0, 1, 2}  # cold start: full pyramid
+    for s in steps[1:]:
+        assert {h["scale"] for h in s.result.history} == {0}  # warm start: finest level only
+    for s, t in zip(steps, translations[1:]):
+        assert np.abs(s.result.displacement - np.array(t)).max() < 0.1
+
+    steps_all = list(correlate_sequence(paths, m, scales=3, warm_scales=None, verbose=False))
+    assert all({h["scale"] for h in s.result.history} == {0, 1, 2} for s in steps_all)
+
+    with pytest.raises(ValueError):
+        list(correlate_sequence(paths, m, warm_scales=0))
+
+
+@pytest.mark.parametrize("residual_threshold", [None, 1e-6])  # 1e-6: re-reference every step
+def test_correlate_sequence_reuse_setup_is_exact(tmp_path, residual_threshold):
+    from br_dic import correlate_sequence
+
+    f = speckle_pattern((128, 128), grain=2.0, seed=17)
+    m = structured_mesh(((20, 108), (20, 108)), 16)
+    translations = [[0.0, 0.0], [1.0, 0.4], [2.3, 1.1], [3.6, 2.0]]
+    paths = _save_sequence(tmp_path, f, translations)
+    kw = dict(scales=2, regularization="laplacian", reg_length=40, verbose=False,
+              residual_threshold=residual_threshold)
+
+    a = list(correlate_sequence(paths, m, reuse_setup=True, **kw))
+    b = list(correlate_sequence(paths, m, reuse_setup=False, **kw))
+    for sa, sb in zip(a, b):
+        assert sa.reference_index == sb.reference_index
+        assert np.allclose(sa.result.U, sb.result.U, rtol=0, atol=1e-10)
+
+
+def test_correlate_sequence_rereference_moves_mesh_and_composes(tmp_path):
+    from br_dic import correlate_sequence
+
+    f = speckle_pattern((192, 192), grain=3.0, seed=18)
+    m = structured_mesh(((50, 140), (50, 140)), 15)
+    # cumulative stretch + translation: the moved mesh must follow the material
+    B = np.array([[0.02, 0.0], [0.0, -0.015]])
+    ts = [[0.0, 0.0], [2.0, 1.0], [4.5, 2.2], [7.0, 3.1]]
+    paths = []
+    for k, t in enumerate(ts):
+        frame = warp_image(f, affine(t, k * B))
+        p = tmp_path / f"frame_{k:03d}.npy"
+        np.save(p, frame.astype(np.float32))
+        paths.append(p)
+
+    def u_true(k, X):
+        return np.asarray(ts[k]) + X @ (k * B).T
+
+    # near-zero threshold: re-reference after every step
+    steps = list(correlate_sequence(paths, m, residual_threshold=1e-6, verbose=False))
+    assert [s.reference_index for s in steps] == [0, 1, 2]
+    assert steps[0].result.mesh is m  # nothing moved before the first re-reference
+    assert np.array_equal(steps[0].U_total, steps[0].result.U)
+    for k, s in enumerate(steps, start=1):
+        # result.mesh sits where the material is in the reference frame
+        ref_k = s.reference_index
+        assert np.allclose(s.result.mesh.nodes, m.nodes + u_true(ref_k, m.nodes), atol=0.1)
+        # total displacement since frame 0, on the input mesh
+        assert np.abs(m.nodal(s.U_total) - u_true(k, m.nodes)).max() < 0.1
+        assert s.result.converged
+    assert np.array_equal(m.nodes, structured_mesh(((50, 140), (50, 140)), 15).nodes)  # input untouched
+
+
+def test_correlate_sequence_fft_only_on_first_frame(tmp_path, monkeypatch):
+    from br_dic import correlate_sequence
+    from br_dic.correlation import dic as dic_module
+
+    calls = []
+    real = dic_module.fft_translation
+    monkeypatch.setattr(dic_module, "fft_translation", lambda *a, **k: calls.append(1) or real(*a, **k))
+
+    f = speckle_pattern((160, 160), grain=3.0, seed=19)
+    m = structured_mesh(((20, 140), (20, 140)), 20)
+    paths = _save_sequence(tmp_path, f, [[0.0, 0.0], [1.0, 0.5], [2.0, 1.0], [3.0, 1.5]])
+
+    steps = list(correlate_sequence(paths, m, residual_threshold=1e-6, verbose=False))
+    assert [s.reference_index for s in steps] == [0, 1, 2]  # two re-references, still one FFT
+    assert len(calls) == 1
+    calls.clear()
+    list(correlate_sequence(paths, m, init_translation=False, residual_threshold=1e-6, verbose=False))
+    assert calls == []
+
+
+def test_inverted_cells_detection():
+    from br_dic.correlation.sequence import _inverted_cells
+    from br_dic.meshing import Mesh
+
+    for element in ("quad4", "tri3"):
+        m = structured_mesh(((0, 40), (0, 40)), 10, element)
+        assert _inverted_cells(m, m) == 0
+        mirrored = Mesh(m.nodes * [-1.0, 1.0], m.cells)  # every element turned inside out
+        assert _inverted_cells(m, mirrored) == m.n_cells

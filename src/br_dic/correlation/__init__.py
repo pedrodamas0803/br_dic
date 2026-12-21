@@ -1,6 +1,15 @@
 """Finite-element DIC (2D) and DVC (3D)."""
 
-from .dic import DIC, DICOptions, DICResult, correlate, fft_translation, initial_displacement
+from .dic import (
+    DIC,
+    DICOptions,
+    DICResult,
+    ReferenceLevel,
+    ReferenceSetup,
+    correlate,
+    fft_translation,
+    initial_displacement,
+)
 from .monitor import ConvergenceMonitor
 from .prealign import PreAligner, PreAlignment, auto_translation, render_alignment, slice_pair
 from .regularization import (
@@ -21,6 +30,8 @@ __all__ = [
     "DICResult",
     "PreAligner",
     "PreAlignment",
+    "ReferenceLevel",
+    "ReferenceSetup",
     "SequenceStep",
     "SparseSolver",
     "auto_translation",

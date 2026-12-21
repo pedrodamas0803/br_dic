@@ -306,6 +306,223 @@ def initial_displacement(warm_start, mesh: Mesh) -> np.ndarray:
                      f"nodal displacements {(mesh.n_nodes, mesh.ndim)} nor a DOF vector ({mesh.n_dofs},)")
 
 
+# DICOptions fields that change the reference-only data of a level: a ReferenceSetup
+# can only be reused by a correlation whose options agree with it on all of them.
+SETUP_FIELDS = ("density", "interp_order", "brightness_correction", "regularization", "reg_length",
+                "coarse_reg_length", "nu", "plane_stress", "solver", "device")
+
+
+@dataclass
+class ReferenceLevel:
+    """Data of one pyramid level that depends only on the reference image and
+    the mesh, built by :class:`ReferenceSetup` and used by :meth:`DIC._iterate`.
+
+    Attributes
+    ----------
+    scale, fac : int
+        Level index and its binning factor ``2**scale``.
+    mesh : Mesh
+        The mesh in this level's pixel coordinates.
+    integ : IntegrationData
+        Integration points inside the reference image (``coords``, ``phi``,
+        ``weights``).
+    n_dropped : int
+        Integration points dropped because they fall outside the reference.
+    reg_kind : str or None
+        Regularisation used on this level.
+    l0 : float or None
+        Its length, in full-resolution pixels.
+    L, a_reg
+        Regularisation operator (or ``None``) and its weight.
+    solver : SparseSolver
+        Factorisation of ``H + a_reg L``.
+    coords_d, phi_d, phiT_d, wgrad_d, fp_d, w_d
+        Device copies of the integration coordinates, ``phi`` and its
+        transpose, ``w grad f``, the (normalised) reference grey levels and
+        the weights.
+    wsum : float
+        Sum of the weights.
+    setup_time : float
+        Seconds it took to build the level.
+    """
+
+    scale: int
+    fac: int
+    mesh: Mesh
+    integ: IntegrationData
+    n_dropped: int
+    reg_kind: str | None
+    l0: float | None
+    L: sp.spmatrix | None
+    a_reg: float
+    solver: SparseSolver
+    coords_d: object
+    phi_d: object
+    phiT_d: object
+    wgrad_d: object
+    fp_d: object
+    w_d: object
+    wsum: float
+    setup_time: float
+
+
+class ReferenceSetup:
+    """Reference-only data of every pyramid level, kept to correlate several
+    deformed images against one reference without rebuilding it.
+
+    In a correlation most of the setup does not depend on the deformed image:
+    the integration points and the interpolation matrix ``phi`` (mesh only),
+    the reference grey levels and gradients, the constant Gauss-Newton matrix
+    ``H + a L`` and its factorisation (reference and mesh). This object builds
+    them once per level, on first use, and :meth:`DIC.run` reuses them when
+    given ``setup=``:
+
+    >>> setup = ReferenceSetup(f, mesh, scales=2, regularization="laplacian", reg_length=40)
+    >>> for g in frames:
+    ...     res = DIC(f, g, mesh, setup.opts).run(setup=setup)
+
+    A level holds the interpolation matrix and the factorisation of the full
+    problem at that resolution, so keeping every level costs memory: drop the
+    coarse ones with :meth:`prune` once they are no longer needed.
+
+    Parameters
+    ----------
+    ref : ndarray or Image
+        Reference image ``[y, x]`` or volume ``[z, y, x]``. Kept by reference
+        (not copied when already float32): do not modify it while the setup is
+        in use.
+    mesh : Mesh
+        Mesh in the reference image's pixel coordinates.
+    options : DICOptions, optional
+        Settings; only :data:`SETUP_FIELDS` matter here. Copied.
+    **kw
+        Individual :class:`DICOptions` fields, overriding ``options``.
+
+    Attributes
+    ----------
+    opts : DICOptions
+        The options the levels are built with.
+    levels : dict of int to ReferenceLevel
+        The levels built so far, by scale.
+    """
+
+    def __init__(self, ref, mesh: Mesh, options: DICOptions | None = None, **kw):
+        self.opts = replace(options) if options is not None else DICOptions()
+        for k, v in kw.items():
+            if not hasattr(self.opts, k):
+                raise TypeError(f"unknown option {k!r}")
+            setattr(self.opts, k, v)
+        if self.opts.regularization and not self.opts.reg_length:
+            raise ValueError("reg_length is required with regularization")
+        self.backend: Backend = get_backend(self.opts.device)
+        self.f = to_numpy(ref.pix if isinstance(ref, Image) else ref).astype(np.float32, copy=False)
+        if self.f.ndim != mesh.ndim:
+            raise ValueError(f"{self.f.ndim}D image with a {mesh.ndim}D mesh")
+        self.mesh = mesh
+        self.levels: dict[int, ReferenceLevel] = {}
+
+    def check(self, f: np.ndarray, mesh: Mesh, opts: DICOptions) -> None:
+        """Raise ``ValueError`` unless a correlation of reference ``f`` on
+        ``mesh`` with ``opts`` can reuse this setup: same image shape, same
+        mesh nodes and the same :data:`SETUP_FIELDS` options. The grey levels
+        of ``f`` are not compared: passing another reference of the same shape
+        silently gives wrong results."""
+        if f.shape != self.f.shape:
+            raise ValueError(f"setup built for an image of shape {self.f.shape}, not {f.shape}")
+        if mesh is not self.mesh and (
+            mesh.n_nodes != self.mesh.n_nodes or not np.array_equal(mesh.nodes, self.mesh.nodes)
+        ):
+            raise ValueError("setup built for another mesh")
+        diff = [k for k in SETUP_FIELDS if getattr(opts, k) != getattr(self.opts, k)]
+        if diff:
+            raise ValueError(f"setup built with other values of {', '.join(diff)}")
+
+    def level(self, s: int) -> ReferenceLevel:
+        """The data of level ``s``, built now if not held yet."""
+        if s not in self.levels:
+            self.levels[s] = self._build(s)
+        return self.levels[s]
+
+    def prune(self, n_scales: int) -> None:
+        """Drop the levels ``s >= n_scales`` to free their memory (they are
+        rebuilt if requested again)."""
+        for s in [s for s in self.levels if s >= n_scales]:
+            del self.levels[s]
+
+    def _build(self, s: int) -> ReferenceLevel:
+        """Build level ``s``: bin the reference, place the integration points,
+        and assemble and factorise the constant system matrix."""
+        o, bk = self.opts, self.backend
+        t0 = time.perf_counter()
+        fac = 2**s
+        mesh = self.mesh.transformed(1.0 / fac, 0.5 / fac - 0.5)
+        if s == 0:
+            kind, l0 = o.regularization, o.reg_length
+        else:  # coarse levels are always regularised, see DICOptions.coarse_reg_length
+            kind = o.regularization or "tikhonov"
+            l0 = o.coarse_reg_length or max(o.reg_length or 0.0, 8 * self.mesh.element_size())
+        F = Image(bin_image(self.f, fac), order=o.interp_order, backend=bk)
+
+        integ: IntegrationData = mesh.integration_points(o.density)
+        inside = F.inside(integ.coords)
+        n_dropped = int(np.count_nonzero(~inside))
+        if n_dropped:
+            integ = integ.subset(inside)
+        w = integ.weights
+        phi = integ.phi
+        coords_d = bk.asarray(integ.coords, np.float64)
+
+        fp = to_numpy(F.interp(coords_d)).astype(np.float64)
+        grad = to_numpy(F.interp_grad(coords_d)).astype(np.float64)
+        del F  # the reference spline is not needed by the iterations
+        if o.brightness_correction:
+            fm = np.average(fp, weights=w)
+            fs = np.sqrt(np.average((fp - fm) ** 2, weights=w))
+            fp = (fp - fm) / fs
+            grad /= fs
+
+        # Hessian (constant): H_cd = phi^T diag(w g_c g_d) phi
+        d = mesh.ndim
+        blocks = [[None] * d for _ in range(d)]
+        for a in range(d):
+            for b in range(a, d):
+                Hab = (phi.T @ sp.diags(w * grad[:, a] * grad[:, b]) @ phi).tocsr()
+                blocks[a][b] = Hab
+                blocks[b][a] = Hab.T if a != b else Hab
+        H = sp.bmat(blocks, format="csr")
+
+        L, a_reg = None, 0.0
+        l0_s = l0 / fac if l0 else None
+        if kind:
+            L = regularization_operator(mesh, kind, o.nu, o.plane_stress, l0_s)
+            a_reg = plane_wave_weight(H, L, mesh, l0_s)
+        A = H + a_reg * L if L is not None else H
+        if L is None:  # guard nodes not seen by any pixel
+            A = A + sp.identity(A.shape[0]) * 1e-8 * A.diagonal().max()
+        solver = SparseSolver(A, o.solver)
+
+        return ReferenceLevel(
+            scale=s,
+            fac=fac,
+            mesh=mesh,
+            integ=integ,
+            n_dropped=n_dropped,
+            reg_kind=kind,
+            l0=l0,
+            L=L,
+            a_reg=a_reg,
+            solver=solver,
+            coords_d=coords_d,
+            phi_d=bk.sparse_matrix(phi),
+            phiT_d=bk.sparse_matrix(phi.T),
+            wgrad_d=bk.asarray(w[:, None] * grad, np.float64),
+            fp_d=bk.asarray(fp),
+            w_d=bk.asarray(w),
+            wsum=float(w.sum()),
+            setup_time=time.perf_counter() - t0,
+        )
+
+
 class DIC:
     """Global finite-element DIC (2D) / DVC (3D) solver.
 
@@ -374,13 +591,16 @@ class DIC:
             print(msg, flush=True)
 
     # ------------------------------------------------------------------ driver
-    def run(self, U0: np.ndarray | None = None, warm_start=None) -> DICResult:
+    def run(self, U0: np.ndarray | None = None, warm_start=None,
+            setup: ReferenceSetup | None = None) -> DICResult:
         """Run the correlation over all pyramid levels and return the result.
 
-        For each level ``s`` from ``scales - 1`` down to 0, both images are
-        binned by ``2**s``, the mesh is mapped to the binned pixel grid, and
-        :meth:`_solve_scale` iterates from the current displacement (scaled
-        to that level). The finest level gives the returned result.
+        For each level ``s`` from ``scales - 1`` down to 0, the reference-only
+        data of the level (see :class:`ReferenceSetup`) is built, or taken from
+        ``setup``, the deformed image is binned by ``2**s``, and
+        :meth:`_iterate` runs the Gauss-Newton iterations from the current
+        displacement (scaled to that level). The finest level gives the
+        returned result.
 
         Parameters
         ----------
@@ -391,6 +611,13 @@ class DIC:
             Initial guess, see :func:`initial_displacement`. Without one, the
             guess is the FFT translation (``init_translation``, the default),
             or zero if ``init_translation=False``.
+        setup : ReferenceSetup, optional
+            Reference-only data (integration points, Hessian, factorisation,
+            ...) of the same reference image and mesh, kept from an earlier
+            call and reused instead of being rebuilt: pass the same object to
+            correlate several deformed images against one reference. Levels it
+            does not hold yet are built and added to it. Without it, each level
+            is built for this call only and freed once solved.
 
         Returns
         -------
@@ -399,7 +626,9 @@ class DIC:
         Raises
         ------
         ValueError
-            If both ``U0`` and ``warm_start`` are given.
+            If both ``U0`` and ``warm_start`` are given, or if ``setup`` was
+            built for another image shape, mesh or setup-related options (see
+            :meth:`ReferenceSetup.check`).
         """
         o = self.opts
         mesh = self.mesh
@@ -418,21 +647,28 @@ class DIC:
                 t = fft_translation(self.f, self.g, mesh)
                 self._log(f"FFT initial translation: {np.round(t, 3)}")
                 U = mesh.dof_vector(np.broadcast_to(t, (mesh.n_nodes, mesh.ndim)))
+        own_setup = setup is None
+        if own_setup:
+            setup = ReferenceSetup(self.f, mesh, o)
+        else:
+            setup.check(self.f, mesh, o)
         history = []
         for s in reversed(range(o.scales)):
             fac = 2**s
-            f = bin_image(self.f, fac)
+            reused = s in setup.levels
+            lvl = setup.level(s)
             g = bin_image(self.g, fac)
-            mesh_s = mesh.transformed(1.0 / fac, 0.5 / fac - 0.5)
-            if s == 0:
-                kind, l0 = o.regularization, o.reg_length
-            else:
-                kind = o.regularization or "tikhonov"
-                l0 = o.coarse_reg_length or max(o.reg_length or 0.0, 8 * mesh.element_size())
-            self._log(f"--- scale {s} (binning {fac}, image {f.shape}, reg {kind} l0={l0})")
-            Us, hist, conv, extra = self._solve_scale(
-                f, g, mesh_s, U / fac, kind, l0 / fac if l0 else None, s, fac
+            self._log(f"--- scale {s} (binning {fac}, image {g.shape}, reg {lvl.reg_kind} l0={lvl.l0})")
+            if lvl.n_dropped:
+                self._log(f"  {lvl.n_dropped} integration points outside the image dropped")
+            self._log(
+                f"  {lvl.integ.n_points} integration points, {lvl.mesh.n_dofs} dofs, "
+                + ("setup reused" if reused else f"setup {lvl.setup_time:.2f}s")
+                + f" on {self.backend.device} / {lvl.solver.method}"
             )
+            Us, hist, conv, extra = self._iterate(lvl, g, U / fac)
+            if own_setup:
+                del setup.levels[s]  # free this level's data before the next, finer one
             U = Us * fac
             history += hist
         finalize = getattr(o.callback, "finalize", None)
@@ -451,15 +687,13 @@ class DIC:
         )
 
     # -------------------------------------------------------------- one scale
-    def _solve_scale(self, f, g, mesh: Mesh, U, reg_kind, l0, scale=0, fac=1):
+    def _iterate(self, lvl: ReferenceLevel, g, U):
         """Modified Gauss-Newton iterations on one pyramid level.
 
-        Setup (once): integration points inside ``f``; reference grey levels
-        and gradients there (normalised if ``brightness_correction``); the
-        constant Gauss-Newton matrix ``H = Phi^T diag(w grad f grad f^T) Phi``
-        (built from the gradient of ``f``, not of the warped ``g``, so it never
-        changes); the regulariser ``L`` with its plane-wave weight ``a``; and
-        one factorisation of ``H + a L``.
+        Everything that depends only on the reference image and the mesh
+        (integration points, reference grey levels and gradients, the constant
+        matrix ``H + a L`` and its factorisation) comes from ``lvl``. Only the
+        deformed image is prepared here.
 
         Each iteration: residual ``r = f(x) - g(x + u(x))``, right-hand side
         ``b = Phi^T (w r grad f) - a L U``, update ``dU = (H + a L)^-1 b``.
@@ -469,21 +703,12 @@ class DIC:
 
         Parameters
         ----------
-        f, g : ndarray
-            Reference and deformed images of this level.
-        mesh : Mesh
-            The mesh in this level's pixel coordinates.
+        lvl : ReferenceLevel
+            Reference-only data of this level.
+        g : ndarray
+            Deformed image of this level (binned by ``lvl.fac``).
         U : ndarray
             Initial DOF vector in this level's pixels.
-        reg_kind : str or None
-            Regularisation kind for this level.
-        l0 : float or None
-            Regularisation length in this level's pixels.
-        scale : int
-            Level index, recorded in the history.
-        fac : int
-            Binning factor ``2**scale``, used to report ``dU_max`` and the
-            callback's ``U`` in full-resolution pixels.
 
         Returns
         -------
@@ -500,55 +725,14 @@ class DIC:
         o, bk = self.opts, self.backend
         xp = bk.xp
         t0 = time.perf_counter()
-        F = Image(f, order=o.interp_order, backend=bk)
+        scale, fac = lvl.scale, lvl.fac
         G = Image(g, order=o.interp_order, backend=bk)
 
-        integ: IntegrationData = mesh.integration_points(o.density)
-        inside = F.inside(integ.coords)
-        if not inside.all():
-            self._log(f"  {np.count_nonzero(~inside)} integration points outside the image dropped")
-            integ = integ.subset(inside)
-        w = integ.weights
-        phi = integ.phi
-        coords_d = bk.asarray(integ.coords, np.float64)
-
-        fp = to_numpy(F.interp(coords_d)).astype(np.float64)
-        grad = to_numpy(F.interp_grad(coords_d)).astype(np.float64)
-        if o.brightness_correction:
-            fm = np.average(fp, weights=w)
-            fs = np.sqrt(np.average((fp - fm) ** 2, weights=w))
-            fp = (fp - fm) / fs
-            grad /= fs
-
-        # Hessian (constant): H_cd = phi^T diag(w g_c g_d) phi
-        d = mesh.ndim
-        blocks = [[None] * d for _ in range(d)]
-        for a in range(d):
-            for b in range(a, d):
-                Hab = (phi.T @ sp.diags(w * grad[:, a] * grad[:, b]) @ phi).tocsr()
-                blocks[a][b] = Hab
-                blocks[b][a] = Hab.T if a != b else Hab
-        H = sp.bmat(blocks, format="csr")
-
-        L, a_reg = None, 0.0
-        if reg_kind:
-            L = regularization_operator(mesh, reg_kind, o.nu, o.plane_stress, l0)
-            a_reg = plane_wave_weight(H, L, mesh, l0)
-        A = H + a_reg * L if L is not None else H
-        if L is None:  # guard nodes not seen by any pixel
-            A = A + sp.identity(A.shape[0]) * 1e-8 * A.diagonal().max()
-        solver = SparseSolver(A, o.solver)
-        self._log(
-            f"  {integ.n_points} integration points, {mesh.n_dofs} dofs, "
-            f"setup {time.perf_counter() - t0:.2f}s on {bk.device} / {solver.method}"
-        )
-
-        phi_d = bk.sparse_matrix(phi)
-        phiT_d = bk.sparse_matrix(phi.T)
-        wgrad_d = bk.asarray(w[:, None] * grad, np.float64)
-        fp_d = bk.asarray(fp)
-        w_d = bk.asarray(w)
-        wsum = float(w.sum())
+        d = lvl.mesh.ndim
+        w = lvl.integ.weights
+        L, a_reg, solver = lvl.L, lvl.a_reg, lvl.solver
+        coords_d, phi_d, phiT_d = lvl.coords_d, lvl.phi_d, lvl.phiT_d
+        wgrad_d, fp_d, w_d, wsum = lvl.wgrad_d, lvl.fp_d, lvl.w_d, lvl.wsum
         extent_d = bk.asarray(G.extent, np.float64)
 
         def residual(U):
@@ -626,7 +810,7 @@ class DIC:
             + (f" ({rms_end / rms0:.1%} of initial)" if rms0 else "")
             + (f", {n_out} points outside the image" if n_out else "")
         )
-        return U, history, converged, {"coords": integ.coords, "residual": r, "weights": w}
+        return U, history, converged, {"coords": lvl.integ.coords, "residual": r, "weights": w}
 
 
 def correlate(ref, deformed, mesh: Mesh, U0=None, warm_start=None, **options) -> DICResult:
